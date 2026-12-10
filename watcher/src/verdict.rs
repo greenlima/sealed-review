@@ -102,7 +102,7 @@ pub const GATEWAY: [&str; 13] = [
 ];
 
 /// A model machine behind the gateway: the client has no connection to it, so it must be one
-/// reached directly.
+/// the gateway's answers listed with the same review hours apart.
 pub const CANDIDATE: [&str; 14] = [
     "quote_signature",
     "tcb_status",
@@ -115,7 +115,7 @@ pub const CANDIDATE: [&str; 14] = [
     "signer_bound",
     "config_measured",
     "model_requested",
-    "reached_directly",
+    "listed_repeatedly",
     "launcher_log_bound",
     "gpu",
 ];

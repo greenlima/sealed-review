@@ -40,9 +40,9 @@ jobs:
         run: target/release/watcher verify --feed feed --key feed-public-a.pem --key feed-public-b.pem | tee verify.json
       - name: Compare the feed with its mirror, read from two RPC providers
         run: target/release/watcher mirror --contract sealed-review-feed.testnet --feed feed --key feed-public-a.pem --key feed-public-b.pem
-      - name: No current verdict expires within 24 hours
+      - name: No current verdict expires within 24 hours, ended hosts aside
         run: |
-          jq -e --argjson now "$(date +%s)" '[.current[].exp - $now] | all(. > 86400)' verify.json \
+          jq -e --argjson now "$(date +%s)" '[.current[] | select(.ended | not) | .exp - $now] | all(. > 86400)' verify.json \
             || { echo "::error::a current verdict expires within 24 hours: a new signed entry is due"; exit 1; }
-      - name: Each reviewed machine still runs the workload its verdict recorded
+      - name: Each reviewed machine still runs the workload and boot its verdict recorded
         run: target/release/watcher drift --feed feed --key feed-public-a.pem --key feed-public-b.pem | tee drift.json

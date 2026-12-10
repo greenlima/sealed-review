@@ -1,4 +1,4 @@
-//! How `ask` reads on a terminal: colour only when stderr is one and `NO_COLOR` is unset.
+//! How `ask` and `drift` read on a terminal: colour only when stderr is one and `NO_COLOR` is unset.
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::drift::{Change, Drift, Seen};
 use crate::feed::OpenCheck;
 use crate::gate::{Pass, scope_name};
 use crate::verdict::{Status, Tier};
@@ -230,6 +231,120 @@ impl Style {
     pub fn failed(self, error: &anyhow::Error) -> String {
         format!("{} {error:#}", self.paint(RED, "✗"))
     }
+
+    /// `drift`'s findings per host: each machine's state, what a change means and each value as
+    /// reviewed and now, then whether a new review is due.
+    pub fn drift(self, drifts: &[Drift]) -> String {
+        let mut out = String::new();
+        let mut changed = 0;
+        for d in drifts {
+            out.push_str(&format!(
+                "{}  {}\n",
+                self.paint(BOLD, &d.host),
+                self.paint(DIM, &format!("entry {}", d.seq))
+            ));
+            for seen in &d.machines {
+                if matches!(seen, Seen::Changed { .. }) {
+                    changed += 1;
+                }
+                out.push_str(&self.seen(seen));
+            }
+            out.push('\n');
+        }
+        let result = match changed {
+            0 => self.paint(
+                GREEN,
+                "✓ every reviewed machine reached matches its verdict",
+            ),
+            n => format!(
+                "{} {n} reviewed machine{} changed since {} verdict",
+                self.paint(RED, "✗ a new review is due:"),
+                plural(n),
+                if n == 1 { "its" } else { "their" }
+            ),
+        };
+        out.push_str(&result);
+        out.push('\n');
+        out
+    }
+
+    fn seen(self, seen: &Seen) -> String {
+        let (mark, code, name, note, changes): (&str, &str, String, String, &[Change]) = match seen
+        {
+            Seen::Unchanged { scope } => {
+                ("✓ unchanged", GREEN, scope_name(scope), String::new(), &[])
+            }
+            Seen::Changed {
+                scope,
+                means,
+                changes,
+            } => (
+                "▲ changed",
+                YELLOW,
+                scope_name(scope),
+                self.paint(BOLD, &means.join("; ")),
+                changes,
+            ),
+            Seen::Unrecorded { scope } => (
+                "· unrecorded",
+                DIM,
+                scope_name(scope),
+                self.paint(DIM, "(the verdict recorded nothing to compare)"),
+                &[],
+            ),
+            Seen::Replica {
+                role,
+                instance_id,
+                of,
+            } => (
+                "· replica",
+                DIM,
+                format!("{role} {}", &instance_id[..instance_id.len().min(8)]),
+                self.paint(DIM, &format!("(booted as {} was)", scope_name(of))),
+                &[],
+            ),
+            Seen::NotReviewed { role, instance_id } => (
+                "· not reviewed",
+                DIM,
+                format!("{role} {}", &instance_id[..instance_id.len().min(8)]),
+                self.paint(DIM, "(not in the verdict)"),
+                &[],
+            ),
+            Seen::NotReached { scope } => {
+                ("· not reached", DIM, scope_name(scope), String::new(), &[])
+            }
+        };
+        let line = format!(
+            "  {}  {}  {note}",
+            self.paint(code, &pad(mark, 14)),
+            pad(&name, 18)
+        );
+        let mut out = format!("{}\n", line.trim_end());
+        let widest = changes
+            .iter()
+            .map(|c| c.what.chars().count())
+            .max()
+            .unwrap_or(0);
+        for c in changes {
+            out.push_str(&format!(
+                "      {}  {} → {}\n",
+                pad(&c.what, widest),
+                abbreviated(&c.reviewed),
+                self.paint(BOLD, &abbreviated(&c.now))
+            ));
+        }
+        out
+    }
+}
+
+/// A hash cut to its first 12 digits; any other value as it is.
+fn abbreviated(value: &str) -> String {
+    let is_hash = value.len() >= 32 && value.chars().all(|c| c.is_ascii_hexdigit());
+    if is_hash {
+        format!("{}…", &value[..12])
+    } else {
+        value.to_owned()
+    }
 }
 
 fn plural(n: usize) -> &'static str {
@@ -327,6 +442,46 @@ mod tests {
                 ),
             ],
         }
+    }
+
+    #[test]
+    fn drift_reads_per_machine_with_each_change() {
+        let hash = |head: &str, fill: &str| format!("{head}{}", fill.repeat(56));
+        let drift = Drift {
+            host: "model.example".into(),
+            seq: 7,
+            at: 0,
+            machines: vec![
+                Seen::Unchanged {
+                    scope: "candidate/19aea1693533/aaf7".into(),
+                },
+                Seen::Changed {
+                    scope: "gateway/fdf4942e9bd3/b125".into(),
+                    means: vec!["new compose".into(), "new workload".into()],
+                    changes: vec![
+                        Change::new("compose hash", hash("53cd435e", "0"), hash("e4b83d92", "1")),
+                        Change::new("r1", "glm.yaml aa (v1)", "glm.yaml bb (v2)"),
+                    ],
+                },
+                Seen::NotReviewed {
+                    role: "gateway".into(),
+                    instance_id: "9a8b7c6d5e4f".into(),
+                },
+            ],
+            reached: Vec::new(),
+            changed_instances: Vec::new(),
+        };
+        let expected = "\
+model.example  entry 7
+  ✓ unchanged     candidate 19aea169
+  ▲ changed       gateway fdf4942e    new compose; new workload
+      compose hash  53cd435e0000… → e4b83d921111…
+      r1            glm.yaml aa (v1) → glm.yaml bb (v2)
+  · not reviewed  gateway 9a8b7c6d    (not in the verdict)
+
+✗ a new review is due: 1 reviewed machine changed since its verdict
+";
+        assert_eq!(PLAIN.drift(&[drift]), expected);
     }
 
     #[test]

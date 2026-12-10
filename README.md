@@ -1,5 +1,9 @@
 # Countersign
 
+> The code judged in the NEAR hackathon is the tag
+> [`submission-2026-11-14`](https://github.com/greenlima/sealed-review/tree/submission-2026-11-14). This is
+> `main`, release `0.2.0`: see [Changes since submission](#changes-since-submission).
+
 Confidential AI asks you to trust that the provider's hardware runs the code it claims, and the provider
 usually issues that evidence itself. A receipt proves afterwards what a machine signed; Countersign decides
 beforehand whether to send your prompt, on a review signed by someone other than the provider:
@@ -25,31 +29,41 @@ beforehand whether to send your prompt, on a review signed by someone other than
   the feed with its mirror every day. It fails when a current verdict expires within a day or a reviewed
   machine now runs another workload: the cue for a new review, usually signed within a day.
 
-For judges, human or AI: [the next section](#check-it-without-an-api-key) checks the signed feed, its NEAR
+To check it yourself: [the next section](#check-it-without-an-api-key) checks the signed feed, its NEAR
 mirror and the gate in about 7 minutes, with no API key, wallet or NEAR account; steps 2 to 7 check the rest.
 For coding agents: [AGENTS.md](AGENTS.md).
 
 A 15-second recording of the gate: [See it run](#see-it-run). What each check requires, how checks become a
 verdict, and what a verdict does not cover: [METHOD.md](METHOD.md). The watcher reviews any model NEAR AI
-serves in a TEE, reached directly or through NEAR's gateway (`--host`, `--model`); the feed covers one so far,
-GLM 5.3 Flash, by both routes.
+serves in a TEE through NEAR's gateway (`--model`), or on a direct endpoint (`--host`); the feed covers one so
+far, GLM 5.3 Flash, through the gateway. NEAR's direct endpoints end on 18 December 2026, and with them the
+feed's direct entries: the direct host's last entry says so.
 
-This repository is our entry in the NEAR hackathon (tracks: Privacy & Private AI, AI Security & Defense).
-NEAR, a provider the feed reviews, pays the hackathon's prizes; see [Independence](METHOD.md#independence).
+This repository began as our entry in the NEAR hackathon (November 2026; tracks: Privacy & Private AI, AI
+Security & Defense), whose prizes NEAR, a provider the feed reviews, pays; the entry was not selected for the
+final. See [Independence](METHOD.md#independence).
 Countersign is the project's name; `sealed-review` is its repository, its NEAR accounts and its policy id.
 
-**Changes since submission.** The code judged in the hackathon is the tag
-[`submission-2026-11-14`](https://github.com/greenlima/sealed-review/tree/submission-2026-11-14). Since then,
-`main` receives only the maintenance needed to keep signing as NEAR's deployment changes, each change listed
-here; every feed entry names the build that drafted it. Further improvements to the watcher, such as a
-record for dstack 0.5.15 (current entries show its `xfam` check as unknown), are held back until the
-hackathon's results.
+Licensed under the [Apache License 2.0](LICENSE).
 
+## Changes since submission
+
+The code judged in the hackathon is the tag
+[`submission-2026-11-14`](https://github.com/greenlima/sealed-review/tree/submission-2026-11-14); every feed
+entry names the build that drafted it. [CHANGELOG.md](CHANGELOG.md) lists each release in full, and
+[ROADMAP.md](ROADMAP.md) what comes next.
+
+- `0.2.0` (11 Dec): NEAR's direct endpoints end on 18 December 2026, so the feed reviews the gateway route
+  alone. A gateway candidate now counts when answers at least 2 hours apart, within 24 hours, list the
+  same machine with the same review (`listed_repeatedly`), where it needed a direct sweep before; the
+  answers are kept in a directory and released with each entry. `watcher end` signs a host's last entry,
+  which the gate, `drift` and the daily check respect. `gate` and `ask` default to the gateway route. The
+  improvements held back since submission are in too: an `xfam` record for dstack 0.5.15, retries when
+  a report request is rate-limited, stricter drafts, and a `drift` that compares boot measurements and
+  the gateway machine and says what each change means.
 - `0.1.1` (22 Nov): NEAR's gateway lists a machine once for each context group it serves (base and long
   context). The watcher keeps one review of such a machine, only when every listing gives the same review,
   and names the repeat in the route's `candidates` check; when the listings differ, it refuses the answer.
-
-Licensed under the [Apache License 2.0](LICENSE).
 
 ## Check it without an API key
 
@@ -87,14 +101,15 @@ The watcher reviews each machine it reaches, with evidence the provider cannot v
 signs the result on a hardware key; the signed feed is mirrored to a contract nobody can change; and a client
 acts on it on its own machine. Steps 2 to 5 below run each part.
 
-## The two routes
+## The route
 
-![The two routes: direct, where TLS ends at the reviewed machine, and through NEAR's gateway, where the prompt is sealed to a reviewed candidate's key](docs/routes.svg)
+![The route through NEAR's gateway: TLS ends at the reviewed gateway machine, and the prompt is sealed to a reviewed candidate's key](docs/routes.svg)
 
-Directly, the gate checks the TLS key of the machine that answers, so the prompt reaches only a reviewed
-machine. Through the gateway, TLS ends at the gateway machine, and no client can see where it forwards the
+TLS ends at the gateway machine, whose key the gate pins, and no client can see where it forwards the
 request; so the gate also encrypts the prompt end to end to the model key of a reviewed candidate, and refuses
-an answer that does not decrypt. The gateway still sees which model is asked, the sizes and the timing.
+an answer that does not decrypt. The gateway still sees which model is asked, the sizes and the timing. A
+candidate counts when gateway answers hours apart list it alike. Until 18 December 2026 the feed also covers
+a direct endpoint, where TLS ends at the model machine itself and the gate checks that machine's key.
 
 ## Why an independent review
 
@@ -149,8 +164,9 @@ tool's result, a rebuild or a recorded reference value for instance, as one of i
 
 - Rust 1.92 or later for the watcher; Rust 1.99.1 for the mirror contract (pinned in
   `mirror/rust-toolchain.toml`, installed by rustup on first use).
-- Network access to the model endpoint, NEAR's endpoint registry (`completions.near.ai`), NEAR's gateway (`cloud-api.near.ai`), Intel's PCS, NVIDIA's attestation service, GitHub (for the dstack
-  OS image) and the two NEAR testnet RPC providers named below.
+- Network access to NEAR's gateway (`cloud-api.near.ai`), Intel's PCS, NVIDIA's attestation service,
+  GitHub (for the dstack OS image) and the two NEAR testnet RPC providers named below; for a direct
+  endpoint, the endpoint itself and NEAR's endpoint registry (`completions.near.ai`).
 
 ## 1. Build and test
 
@@ -161,61 +177,61 @@ cargo test -p watcher
 
 See: the binary at `target/release/watcher`; every test passes without network access.
 
-## 2. Review the live endpoint
+## 2. Review the route through NEAR's gateway
 
 ```sh
 alias watcher=target/release/watcher
-watcher fetch --out near
+watcher gateway fetch --out gateway
+```
+
+See: `<TLS key>: N candidate listing(s); saved gateway/answer-<time>.json; 0 earlier answer(s) kept, 0
+dropped (24 h old)`. Each answer is kept in `gateway` for 24 hours. A candidate counts only when answers at
+least 2 hours apart list it alike, so fetch again two hours or more later:
+
+```sh
+watcher gateway fetch --out gateway
+watcher gateway image gateway
+watcher gateway check gateway
+```
+
+See: `kept: an answer fetched 2.3 h ago, 21.7 h left`, then the OS images of the gateway and of each
+candidate, then, per candidate, how its listings counted (`listed with the same review by 2 answers over
+2.3 h within 24 hours`), then the route's review of the newest answer as JSON: the gateway machine's checks,
+each candidate's, and the route's own two checks. Each check has its link of the chain, its status (`pass`,
+`warn`, `fail`, `unknown`) and the reason, and each review its `tier` (`affirming`, `warning`,
+`contraindicated` or `none`). The route is at most `warning`, because no client can see which machine the
+gateway forwards to (`forwarding_observable`). A candidate listed once, or by answers less than 2 hours
+apart, warns (`listed_repeatedly`). `gateway fetch --model <model id>` reviews the route for another model
+(the default is `z-ai/glm-5.3-flash`).
+
+## 2b. Review a direct endpoint
+
+NEAR's direct endpoints end on 18 December 2026; until then, and for any provider that serves a model
+directly:
+
+```sh
+watcher fetch --host glm-5-3-flash.completions.near.ai --out near
+watcher image near/machine-1.json
+watcher check near/machine-1.json
 ```
 
 See: one line per machine reached (its TLS key, then `ok` or what is missing), then a summary such as
 `1 machine(s) in 5 fetch(es): 1 new, 0 seen again; 0 kept from earlier sweeps, 0 dropped (24 h old); 1 machine(s) in near`.
 Fetching stops after 4 fetches in a row reach no new machine. Each machine's evidence is saved as
-`near/machine-N.json`. Running `fetch` again refreshes the machines it reaches again (`seen again`) and
-adds new ones; evidence 24 hours old drops out. Without `--host`, `fetch` reviews GLM 5.3 Flash's direct
-endpoint, `glm-5-3-flash.completions.near.ai`, the only model this repository's feed covers;
-`--host <model host>` reviews another model NEAR AI serves in a TEE, from the hosts NEAR's registry
+`near/machine-N.json`; running `fetch` again refreshes the machines it reaches again (`seen again`) and adds
+new ones, and evidence 24 hours old drops out. Then the published dstack OS image, checked against the hash
+the report declares, and the machine's review as JSON. `--host` names any host NEAR's registry
 (`completions.near.ai/endpoints`) lists.
 
 ```sh
-watcher image near/machine-1.json
-watcher check near/machine-1.json
-```
-
-See: the published dstack OS image fetched into `~/.cache/sealed-review/images`, checked against the hash
-the report declares; then the review as JSON. It contains the release's facts, one entry per check, each
-with its link of the chain, its status (`pass`, `warn`, `fail`, `unknown`) and the reason, and the overall
-`tier` (`affirming`, `warning`, `contraindicated` or `none`).
-
-```sh
 cp near/machine-1.json near/before.json
-watcher fetch --out near
+watcher fetch --host glm-5-3-flash.completions.near.ai --out near
 watcher diff near/before.json near/machine-1.json
 ```
 
 See: what differs between two saved bundles (facts, check statuses, tier, launcher log) and whether they
-are the same instance. Any two bundles of one endpoint work: two machines of one sweep, or a copy kept
-from an earlier sweep and the same machine fetched again after a new release.
-
-## 2b. Review the route through NEAR's gateway
-
-```sh
-watcher gateway fetch --out gateway.json
-watcher gateway image gateway.json
-watcher gateway check gateway.json --direct near
-```
-
-See: `<instance>: N candidate machine(s); saved gateway.json`, then the OS images of the gateway and of
-each candidate, then the route's review as JSON: the gateway machine's checks, each candidate's, and the
-route's own two checks. The route is at most `warning`, because no client can see which machine the gateway
-forwards to (`forwarding_observable`). Each candidate must be a machine the direct sweep in `near` reached
-within 24 hours (`reached_directly`). `gateway fetch --model <model id>` reviews the route for another model
-(the default is `z-ai/glm-5.3-flash`); `--direct` then names a direct sweep of that same model.
-
-A candidate the sweep did not reach makes its check `unknown` and the route `none`, which the gate refuses.
-Since 13 Nov NEAR's gateway reports every machine it may forward to; one of them serves NEAR's long-context
-host, `glm-5-3-flash-long.completions.near.ai`, which `fetch` does not sweep, so entry 12 is `none`.
-Accepting a sweep of each host that serves the model is planned.
+are the same instance. Any two bundles of one endpoint work, including bundles from an entry's released
+evidence (step 3b).
 
 ## 3. Verify the signed feed
 
@@ -250,13 +266,15 @@ watcher verify --feed feed --key feed-public-a.pem --key feed-public-b.pem
 See: the current verdict per host as JSON, with its sequence number, status, expiry, any correction and
 the TLS keys of the machines it reviewed. The gateway route is named `cloud-api.near.ai/z-ai/glm-5.3-flash`;
 its only TLS key is the gateway machine's, and its `model_keys` are the candidates' keys a request may be
-encrypted to. `keys` lists both keys and the entry that retired a key, if any. Changing one byte of any
-entry makes `verify` fail.
+encrypted to. A host that stopped serving shows `ended`, with the reason and its successor, from its
+signed last entry. `keys` lists both keys and the entry that retired a key, if any. Changing one byte of
+any entry makes `verify` fail.
 
 ## 3b. Rerun the review behind an entry
 
-Each entry's evidence is attached to the release `feed-<seq>`, six digits, as the entry's file is named:
-the bundles `watcher fetch` saved (and `gateway.json` for the gateway route), with their SHA-256 sums.
+Each entry's evidence is attached to the release `feed-<seq>`, six digits, as the entry's file is named,
+with its SHA-256 sums: for a direct entry, the bundles `watcher fetch` saved under `near/`; for a gateway
+entry from release 0.2.0 on, the answers it rests on under `gateway/`.
 
 ```sh
 seq=000001
@@ -273,13 +291,18 @@ jq -c '{nonce, fetched_at}' evidence/$seq/near/machine-*.json
 See: `OK` for each file; the review of each machine, with the tier and checks the entry records for it;
 and every nonce and fetch time in the entry found in a bundle. Intel's signature on the quote covers the
 nonce, so the bundle is the evidence the signed entry rests on. For a gateway entry, the entry's nonce and
-fetch time are the gateway fetch's, in `gateway.json`; the `near/` bundles are the direct sweep its candidates
-are checked against:
+fetch time are its newest answer's, and `sr_scope.earlier_answers` names the fetch times of the earlier
+answers its candidates were counted from:
 
 ```sh
-watcher gateway check evidence/$seq/gateway.json --direct evidence/$seq/near
-jq -c '{nonce, fetched_at}' evidence/$seq/gateway.json
+watcher gateway check evidence/$seq/gateway
+jq -c '{nonce, fetched_at}' evidence/$seq/gateway/answer-*.json
 ```
+
+An entry is rerun with the build that drafted it, which it names in `ear_verifier_id.build`. Entries
+drafted by `sealed-review-watcher/0.1.0` or `0.1.1` carry `gateway.json` and a direct sweep instead; check
+out the tag `submission-2026-11-14` or `maintenance-0.1.1`, build, and run
+`watcher gateway check evidence/$seq/gateway.json --direct evidence/$seq/near`.
 
 ## 4. Compare the feed with its NEAR testnet mirror
 
@@ -301,27 +324,33 @@ from the same two RPC providers:
 ```sh
 view() { curl -s "$1" -H 'Content-Type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"query\",\"params\":{\"request_type\":\"call_function\",\"finality\":\"final\",\"account_id\":\"sealed-review-feed.testnet\",\"method_name\":\"$2\",\"args_base64\":\"$(printf '%s' "$3" | base64 -w0)\"}}" | jq -c '.result.result | implode | fromjson'; }
 for url in https://test.rpc.fastnear.com https://archival-rpc.testnet.near.org; do
-  echo "$url"; view "$url" hosts '{}'; view "$url" latest '{"host":"glm-5-3-flash.completions.near.ai"}'
+  echo "$url"; view "$url" hosts '{}'
+  view "$url" latest '{"host":"cloud-api.near.ai/z-ai/glm-5.3-flash"}'
+  view "$url" latest '{"host":"glm-5-3-flash.completions.near.ai"}'
 done
 ```
 
 See: each host's current entry, status and expiry (`exp`, in Unix seconds), identical from both providers.
+Once the direct host has ended, its latest entry is the signed end, status `none`; the contract's `entry`
+method (`{"seq": N}`) returns that entry itself, whose `sr_scope.ended` gives the reason and the successor.
 Every `append` that added an entry is also listed on a block explorer, a third view of the
 chain, for example [NearBlocks](https://testnet.nearblocks.io/address/sealed-review-feed.testnet), whose
 Access Keys tab is empty.
 
 Steps 3 and 4 also run every day in public, in `.github/workflows/check.yml`, without secrets: a run fails
-if an entry does not verify, the mirror does not confirm the feed, a current verdict expires within 24
-hours, or a reviewed machine now runs another workload than its verdict recorded. That last check is
-`watcher drift`, which you can run too:
+if an entry does not verify, the mirror does not confirm the feed, a current verdict of a host that has
+not ended expires within 24 hours, or a reviewed machine now runs another workload or boots other code than
+its verdict recorded. That last check is `watcher drift`, which you can run too:
 
 ```
 watcher drift --feed feed --key feed-public-a.pem --key feed-public-b.pem
 ```
 
-See: per host, each machine reached, as `unchanged`, `changed` (with each service that moved),
-`unrecorded` (an entry from before workloads were recorded), `not_reviewed` (a machine no verdict covers,
-which the gate refuses) or `not_reached`. See its runs under the repository's Actions tab.
+See: per host, each machine reached, the gateway machine included, as `unchanged`, `changed` (what the
+change means, such as "new kernel", then each value as reviewed → now), `unrecorded` (an entry from before
+workloads were recorded), `replica` (booted and running exactly like a reviewed machine but for its instance
+id), `not_reviewed` (a machine no verdict covers, which the gate refuses) or `not_reached`. Add `--json` for
+the result as JSON. See its runs under the repository's Actions tab.
 
 ## 5. Gate a request
 
@@ -329,31 +358,26 @@ which the gate refuses) or `not_reached`. See its runs under the repository's Ac
 watcher gate --contract sealed-review-feed.testnet --key feed-public-a.pem --key feed-public-b.pem
 ```
 
-See: whether a request to the host may be sent, and to which machines. Only an unexpired `affirming`
-verdict passes; `--accept warning` also lets `warning` through, and `open` lists every check of the
-verdict that did not pass, with its reason (each check id is explained in [METHOD.md](METHOD.md)).
+See: whether a request to the gateway route of GLM 5.3 Flash may be sent, and to which machines. Only an
+unexpired `affirming` verdict passes; `--accept warning` also lets `warning` through, and `open` lists every
+check of the verdict that did not pass, with its reason (each check id is explained in
+[METHOD.md](METHOD.md)). `--host` names another host; for an ended host, the refusal names the entry that
+ended it and its successor.
 
 ```sh
-NEARAI_API_KEY=... watcher ask --contract sealed-review-feed.testnet --key feed-public-a.pem --key feed-public-b.pem --prompt "Hello"
+NEARAI_API_KEY=... watcher ask --contract sealed-review-feed.testnet --key feed-public-a.pem --key feed-public-b.pem --accept warning --prompt "Hello"
 ```
 
-See: while the verdict is `warning`, a refusal naming it; with `--accept warning`, a table of each check the
-verdict did not pass, with its reason, before the request is sent; then the TLS key of the machine that served it, and the model's answer between two rules (on
-stdout, the answer alone; colour only on a terminal, and never with `NO_COLOR` set). The gate checks the server's key
-during the TLS handshake, so no request byte reaches a machine the verdict did not review.
-
-```sh
-NEARAI_API_KEY=... watcher ask --contract sealed-review-feed.testnet --key feed-public-a.pem --key feed-public-b.pem --accept warning \
-  --host cloud-api.near.ai/z-ai/glm-5.3-flash --prompt "Hello"
-```
-
-See: the same through the gateway, plus `end-to-end encrypted to model key …`. The prompt leaves your
-machine encrypted to a reviewed model key, and an answer that does not decrypt to this request's key is
-refused. What this does and does not hide: [METHOD.md](METHOD.md#what-passing-the-gate-means).
-
-While the current gateway entry is `none` (entry 12, see step 2b), this stops at a refusal that begins
-`refused: verdict 12 is "none"`: the gate refusing a route it could not fully review. The direct route above
-is unaffected.
+See: without `--accept warning`, a refusal naming the verdict; with it, a table of each check the verdict
+did not pass, with its reason, before the request is sent; then the TLS key of the gateway machine that
+served it, `end-to-end encrypted to model key …`, and the model's answer between two rules (on stdout, the
+answer alone; colour only on a terminal, and never with `NO_COLOR` set). The gate checks the server's key
+during the TLS handshake, so no request byte reaches a machine the verdict did not review; the prompt
+leaves your machine encrypted to a reviewed model key, and an answer that does not decrypt to this
+request's key is refused. This uses version 2 of NEAR's encryption, which a changed gateway could get
+around. What this does and does not hide:
+[METHOD.md](METHOD.md#what-passing-the-gate-means). For a direct host, add `--host <host> --model <model
+id>`.
 
 ## 6. The mirror contract
 
@@ -388,16 +412,16 @@ build prints a `SHA-256 checksum bs58` equal to the deployed `code_hash`; and th
 
 ```sh
 cd compare
-cargo run -- ../near/machine-1.json
+cargo run -- ../evidence/000001/near/machine-1.json
 ```
 
 See: NEAR's Rust SDK run on the same evidence as the watcher, on its defaults and on a strict policy, and
-for each case whether the two agree.
+for each case whether the two agree. Any direct bundle works, from step 2b or an entry's evidence (step 3b).
 
 ## How it was built
 
-All code in this repository was written during the hackathon, from 30 October 2026; no earlier code of
-ours is reused. Main libraries: `dcap-qvl` (Intel TDX quote verification), `dstack-mr` and `dstack-types`
+All code in this repository was written from 30 October 2026, starting during the hackathon; no earlier
+code of ours is reused. Main libraries: `dcap-qvl` (Intel TDX quote verification), `dstack-mr` and `dstack-types`
 (dstack's measurement calculator and types), `rustls` and `reqwest` (TLS with the server's key checked
 during the handshake), `ring`, `sha2`, `hkdf`, `chacha20poly1305` and `curve25519-dalek` (signatures,
 hashes and NEAR's end-to-end encryption), `x509-cert` and `der` (the TLS certificate's key and NVIDIA's certificates), `near-sdk` (the
@@ -411,5 +435,5 @@ Written with AI coding assistants (Cursor); every change reviewed and tested by 
 ![The gate refusing a prompt to NEAR AI's gateway on a "warning" verdict, then, once the user accepts
 warnings, listing each warning and sending the prompt end-to-end encrypted](docs/demo.gif)
 
-Recorded on 10 Nov 2026, when the gateway route (entry 4) read `warning`; the current gateway entry reads
-`none` ([step 2b](#2b-review-the-route-through-nears-gateway)).
+Recorded on 10 Nov 2026 with release 0.1.0, when the gateway route (entry 4) read `warning`; the current
+gateway entry and its checks are in [step 3](#3-verify-the-signed-feed).

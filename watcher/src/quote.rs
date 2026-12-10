@@ -102,9 +102,22 @@ fn compare(id: &'static str, reference: &Appraisal, other: Result<Appraisal, Fai
             2,
             id,
             Status::Warn,
-            format!("differs from Intel's standard set: {}", describe(&o)),
+            format!(
+                "differs from Intel's standard set: {}; the standard set gives {}; advisories not in the standard set [{}]",
+                describe(&o),
+                describe(reference),
+                added_advisories(&reference.advisory_ids, &o.advisory_ids).join(", ")
+            ),
         ),
     }
+}
+
+fn added_advisories<'a>(reference: &[String], other: &'a [String]) -> Vec<&'a str> {
+    other
+        .iter()
+        .filter(|id| !reference.contains(id))
+        .map(String::as_str)
+        .collect()
 }
 
 /// Links 1–2: the quote's signature chain and its TCB status, from Intel's standard collateral,
@@ -145,4 +158,24 @@ pub fn checks(bundle: &Bundle, quote: &[u8]) -> (Vec<Check>, Option<Appraisal>) 
         compare("collateral_second_opinion", &reference, phala),
     ];
     (checks, Some(reference))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn added_advisories_are_those_missing_from_the_reference() {
+        let reference = ids(&["INTEL-SA-01314"]);
+        let early = ids(&["INTEL-SA-01439", "INTEL-SA-01314", "INTEL-SA-01442"]);
+        assert_eq!(
+            added_advisories(&reference, &early),
+            ["INTEL-SA-01439", "INTEL-SA-01442"]
+        );
+        assert!(added_advisories(&early, &reference).is_empty());
+    }
 }

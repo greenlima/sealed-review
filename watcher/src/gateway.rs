@@ -1,5 +1,4 @@
-use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
@@ -12,10 +11,20 @@ use crate::fetch;
 use crate::image::Images;
 use crate::report::Report;
 use crate::review::{self, Role};
-use crate::verdict::{Check, Status, Tier};
+use crate::verdict::{self, Check, Status, Tier};
 
 /// NEAR's gateway, which NEAR recommends to its users over the direct model hosts.
 pub const HOST: &str = "cloud-api.near.ai";
+
+/// The model the watcher reviews by default, and its feed name through the gateway: `<HOST>/<MODEL>`.
+pub const MODEL: &str = "z-ai/glm-5.3-flash";
+pub const ROUTE: &str = "cloud-api.near.ai/z-ai/glm-5.3-flash";
+
+/// A candidate passes `listed_repeatedly` only when answers at least this far apart, all within
+/// 24 hours, list it with the same review.
+pub const MIN_SPAN_SECS: u64 = 2 * 60 * 60;
+
+const ANSWER_PREFIX: &str = "answer-";
 
 /// Everything one gateway answer rests on, saved as fetched so the checks can be re-run offline.
 #[derive(Debug, Serialize, Deserialize)]
@@ -69,18 +78,20 @@ fn url(model: &str, nonce: &str) -> Result<String> {
     ))
 }
 
+fn answer_request(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+    client
+        .get(url)
+        .header(ACCEPT, "application/json")
+        .header("x-no-aliasing", "true")
+}
+
 /// Fetches the gateway's answer for `model` with our nonce, without an API key, then the collateral
 /// for every quote in it and NRAS's verdict on each candidate's GPU evidence.
 pub async fn fetch(model: &str) -> Result<Bundle> {
     let client = fetch::client()?;
     let nonce = fetch::new_nonce()?;
-    let response = client
-        .get(url(model, &nonce)?)
-        .header(ACCEPT, "application/json")
-        .header("x-no-aliasing", "true")
-        .send()
-        .await?
-        .error_for_status()?;
+    let url = url(model, &nonce)?;
+    let response = fetch::send_rate_limited(|| answer_request(&client, &url), HOST).await?;
     let (report, peer_spki_sha256) = fetch::body_and_peer(response).await?;
     let fetched_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let answer = Answer::parse(&report)?;
@@ -103,19 +114,16 @@ pub async fn fetch(model: &str) -> Result<Bundle> {
     })
 }
 
-/// The candidates' reports in one gateway answer for `model`, without collateral or GPU evidence.
-pub async fn candidates(model: &str) -> Result<Vec<Report>> {
-    let response = fetch::client()?
-        .get(url(model, &fetch::new_nonce()?)?)
-        .header(ACCEPT, "application/json")
-        .header("x-no-aliasing", "true")
-        .send()
-        .await?
-        .error_for_status()?;
+/// The gateway machine's report, then the candidates', in one gateway answer for `model`, without
+/// collateral or GPU evidence.
+pub async fn machines(model: &str) -> Result<Vec<Report>> {
+    let client = fetch::client()?;
+    let url = url(model, &fetch::new_nonce()?)?;
+    let response = fetch::send_rate_limited(|| answer_request(&client, &url), HOST).await?;
     let (report, _) = fetch::body_and_peer(response).await?;
-    Answer::parse(&report)?
-        .model_attestations
-        .iter()
+    let answer = Answer::parse(&report)?;
+    std::iter::once(answer.gateway_attestation)
+        .chain(answer.model_attestations)
         .map(|raw| Report::parse(raw.get()))
         .collect()
 }
@@ -177,36 +185,161 @@ impl Bundle {
     }
 }
 
-/// TLS keys of the machines serving `model` that a direct sweep reached within 24 hours of `at`.
-pub fn direct_keys(bundles: &[bundle::Bundle], model: &str, at: u64) -> HashSet<String> {
-    bundles
-        .iter()
-        .filter(|b| b.fetched_at.abs_diff(at) < MAX_AGE_SECS)
-        .filter(|b| Report::parse(&b.report).is_ok_and(|r| r.model_name.as_deref() == Some(model)))
-        .map(|b| b.peer_spki_sha256.to_ascii_lowercase())
-        .collect()
+/// The answers kept in `dir`, as file paths.
+fn answer_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name.starts_with(ANSWER_PREFIX) && name.ends_with(".json") {
+            files.push(path);
+        }
+    }
+    Ok(files)
 }
 
-fn reached_directly(report: &Report, direct: Option<&HashSet<String>>) -> Check {
-    let (status, detail) = match (direct, report.tls_cert_fingerprint.as_deref()) {
-        (None, _) => (
-            Status::Unknown,
-            "no direct sweep to compare with".to_owned(),
-        ),
-        (_, None) => (Status::Unknown, "the candidate binds no TLS key".to_owned()),
-        (Some(keys), Some(fp)) if keys.contains(&fp.to_ascii_lowercase()) => (
-            Status::Pass,
-            format!("TLS key {fp} belongs to a machine reached directly"),
-        ),
-        (Some(keys), Some(fp)) => (
-            Status::Unknown,
-            format!(
-                "TLS key {fp} is not among the {} machines reached directly within 24 hours",
-                keys.len()
-            ),
+/// The answers at `path`, oldest first: every answer of a directory `gateway fetch` fills, or one
+/// saved answer.
+pub fn answers(path: &Path) -> Result<Vec<Bundle>> {
+    if path.is_file() {
+        return Ok(vec![Bundle::read(path)?]);
+    }
+    let mut answers = answer_files(path)?
+        .iter()
+        .map(|p| Bundle::read(p))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        !answers.is_empty(),
+        "{} holds no gateway answer",
+        path.display()
+    );
+    answers.sort_by_key(|a| a.fetched_at);
+    Ok(answers)
+}
+
+/// What `save` left in the directory.
+pub struct Saved {
+    pub path: PathBuf,
+    /// Fetch times of the earlier answers kept, oldest first.
+    pub kept: Vec<u64>,
+    /// Answers removed for being 24 hours old.
+    pub dropped: usize,
+}
+
+/// Writes `answer` into `dir`, next to the answers of the last 24 hours, and removes older ones.
+pub fn save(dir: &Path, answer: &Bundle, now: u64) -> Result<Saved> {
+    ensure!(
+        !dir.is_file(),
+        "{} is a file; gateway answers are kept in a directory",
+        dir.display()
+    );
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let (mut kept, mut dropped) = (Vec::new(), 0);
+    for path in answer_files(dir)? {
+        let earlier = Bundle::read(&path)?;
+        ensure!(
+            earlier.model == answer.model && earlier.host == answer.host,
+            "{} holds answers for {} on {}, not {}",
+            dir.display(),
+            earlier.model,
+            earlier.host,
+            answer.model
+        );
+        if earlier.fetched_at.saturating_add(MAX_AGE_SECS) > now {
+            kept.push(earlier.fetched_at);
+        } else {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            dropped += 1;
+        }
+    }
+    let path = dir.join(format!("{ANSWER_PREFIX}{}.json", answer.fetched_at));
+    ensure!(!path.exists(), "{} exists already", path.display());
+    answer.write(&path)?;
+    kept.sort_unstable();
+    Ok(Saved {
+        path,
+        kept,
+        dropped,
+    })
+}
+
+/// Who a candidate is across answers: its instance, its compose and the TLS key its report binds.
+type Identity = (String, String, Option<String>);
+
+/// Each check's status, in the review's order.
+type Outcome = Vec<(&'static str, Status)>;
+
+/// The candidates of an earlier answer, reviewed the same way as the newest one.
+struct Earlier {
+    fetched_at: u64,
+    listings: Vec<(Identity, Outcome)>,
+}
+
+fn identity(review: &review::Review) -> Identity {
+    (
+        review.facts.instance_id.clone(),
+        review.facts.compose_hash.clone(),
+        review.facts.tls_key.clone(),
+    )
+}
+
+fn outcome(review: &review::Review) -> Outcome {
+    review.checks.iter().map(|c| (c.id, c.status)).collect()
+}
+
+fn hours(secs: u64) -> String {
+    format!("{:.1} h", secs as f64 / 3600.0)
+}
+
+/// Passes when the answers that list this machine with the same review span at least
+/// `MIN_SPAN_SECS`; a machine seen once, or only within a shorter span, warns.
+fn listed_repeatedly(candidate: &review::Review, at: u64, earlier: &[Earlier]) -> Check {
+    let (identity, outcome) = (identity(candidate), outcome(candidate));
+    let (mut first, mut answers, mut differing) = (at, 1, 0);
+    for answer in earlier {
+        let mut same_machine = answer
+            .listings
+            .iter()
+            .filter(|(i, _)| *i == identity)
+            .peekable();
+        if same_machine.peek().is_none() {
+            continue;
+        }
+        if same_machine.any(|(_, o)| *o == outcome) {
+            first = first.min(answer.fetched_at);
+            answers += 1;
+        } else {
+            differing += 1;
+        }
+    }
+    let span = at - first;
+    let status = if span >= MIN_SPAN_SECS {
+        Status::Pass
+    } else {
+        Status::Warn
+    };
+    let mut detail = match answers {
+        1 => "listed only by this answer within 24 hours".to_owned(),
+        n => format!(
+            "listed with the same review by {n} answers over {} within 24 hours",
+            hours(span)
         ),
     };
-    Check::new(5, "reached_directly", status, detail)
+    if status == Status::Warn && answers > 1 {
+        detail.push_str(&format!(
+            "; the listings must span {}",
+            hours(MIN_SPAN_SECS)
+        ));
+    }
+    if differing > 0 {
+        detail.push_str(&format!(
+            "; {differing} earlier answer(s) listed it with a different review"
+        ));
+    }
+    Check::new(5, "listed_repeatedly", status, detail)
 }
 
 /// The report's `model_name` is the serving machine's own claim; the quote does not cover it.
@@ -234,6 +367,8 @@ pub struct Review {
     pub tier: Tier,
     /// Checks on the route as a whole, beyond any one machine.
     pub route: Vec<Check>,
+    /// Fetch times of the earlier answers within 24 hours that `listed_repeatedly` counted from.
+    pub earlier: Vec<u64>,
     pub gateway: review::Review,
     pub candidates: Vec<review::Review>,
 }
@@ -289,29 +424,65 @@ fn route_tier(gateway: Tier, candidates: &[Tier]) -> Tier {
     }
 }
 
-/// Reviews the gateway machine and each candidate; `direct` holds the bundles of a direct sweep
-/// of the same model. Deterministic: the same inputs give the same review.
-pub fn review(
-    bundle: Bundle,
-    direct: Option<&[bundle::Bundle]>,
-    images: &Images,
-) -> Result<Review> {
-    let (host, model, fetched_at) = (bundle.host.clone(), bundle.model.clone(), bundle.fetched_at);
-    let (nonce, peer_spki_sha256) = (bundle.nonce.clone(), bundle.peer_spki_sha256.clone());
-    let keys = direct.map(|d| direct_keys(d, &model, fetched_at));
-    let (gateway, candidates) = bundle.machines()?;
-    let gateway = review::machine(&gateway, images, Role::Gateway, Vec::new())?;
+/// The gateway machine and each candidate of one answer; the candidates are reviewed without
+/// `listed_repeatedly`, which needs the other answers.
+fn candidates_of(answer: Bundle, images: &Images) -> Result<(bundle::Bundle, Vec<review::Review>)> {
+    let model = answer.model.clone();
+    let (gateway, candidates) = answer.machines()?;
     let candidates = candidates
         .iter()
         .map(|c| {
-            let report = Report::parse(&c.report)?;
-            let extra = vec![
-                model_requested(&report, &model),
-                reached_directly(&report, keys.as_ref()),
-            ];
+            let extra = vec![model_requested(&Report::parse(&c.report)?, &model)];
             review::machine(c, images, Role::Candidate, extra)
         })
         .collect::<Result<Vec<_>>>()?;
+    Ok((gateway, candidates))
+}
+
+fn with_listing(mut candidate: review::Review, at: u64, earlier: &[Earlier]) -> review::Review {
+    candidate
+        .checks
+        .push(listed_repeatedly(&candidate, at, earlier));
+    candidate.checks.sort_by_key(|c| c.link);
+    candidate.tier = verdict::tier(&candidate.checks, &verdict::CANDIDATE);
+    candidate
+}
+
+/// Reviews the newest of `answers` (one model's gateway answers) and counts, for each of its
+/// candidates, the earlier answers within 24 hours that list it with the same review.
+/// Deterministic: the same answers give the same review.
+pub fn review(mut answers: Vec<Bundle>, images: &Images) -> Result<Review> {
+    answers.sort_by_key(|a| a.fetched_at);
+    let latest = answers.pop().context("no gateway answer to review")?;
+    let (host, model, fetched_at) = (latest.host.clone(), latest.model.clone(), latest.fetched_at);
+    let (nonce, peer_spki_sha256) = (latest.nonce.clone(), latest.peer_spki_sha256.clone());
+    let earlier = answers
+        .into_iter()
+        .filter(|a| a.fetched_at < fetched_at && fetched_at - a.fetched_at < MAX_AGE_SECS)
+        .map(|a| {
+            ensure!(
+                a.model == model && a.host == host,
+                "an earlier answer is for {} on {}, not {model}",
+                a.model,
+                a.host
+            );
+            let at = a.fetched_at;
+            let (_, candidates) = candidates_of(a, images)?;
+            Ok(Earlier {
+                fetched_at: at,
+                listings: candidates
+                    .iter()
+                    .map(|c| (identity(c), outcome(c)))
+                    .collect(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (gateway, candidates) = candidates_of(latest, images)?;
+    let gateway = review::machine(&gateway, images, Role::Gateway, Vec::new())?;
+    let candidates: Vec<review::Review> = candidates
+        .into_iter()
+        .map(|c| with_listing(c, fetched_at, &earlier))
+        .collect();
     let listings = candidates.len();
     let candidates = distinct(candidates)?;
     let tiers: Vec<Tier> = candidates.iter().map(|c| c.tier).collect();
@@ -324,6 +495,7 @@ pub fn review(
         peer_spki_sha256,
         tier: route_tier(gateway.tier, &tiers),
         route: route_checks(listings, candidates.len()),
+        earlier: earlier.iter().map(|e| e.fetched_at).collect(),
         gateway,
         candidates,
     })
@@ -353,9 +525,9 @@ pub(crate) fn distinct(listed: Vec<review::Review>) -> Result<Vec<review::Review
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::slice;
 
-    const MODEL: &str = "z-ai/glm-5.3-flash";
+    use super::*;
 
     fn report(model: Option<&str>, fingerprint: Option<&str>) -> Report {
         let mut value = serde_json::json!({
@@ -395,14 +567,133 @@ mod tests {
         assert_eq!(route_checks(0, 0)[0].status, Status::Unknown);
     }
 
+    const AT: u64 = 1_800_000_000;
+
+    fn listing(instance: &str, tls: &str) -> review::Review {
+        review::sample(instance, Some(tls.repeat(32)), AT)
+    }
+
+    fn earlier(age: u64, candidates: &[review::Review]) -> Earlier {
+        Earlier {
+            fetched_at: AT - age,
+            listings: candidates
+                .iter()
+                .map(|c| (identity(c), outcome(c)))
+                .collect(),
+        }
+    }
+
     #[test]
-    fn candidate_must_be_reached_directly() {
-        let keys: HashSet<String> = ["ab".to_owned()].into();
-        let status = |fp, keys| reached_directly(&report(Some(MODEL), fp), keys).status;
-        assert_eq!(status(Some("AB"), Some(&keys)), Status::Pass);
-        assert_eq!(status(Some("cd"), Some(&keys)), Status::Unknown);
-        assert_eq!(status(None, Some(&keys)), Status::Unknown);
-        assert_eq!(status(Some("ab"), None), Status::Unknown);
+    fn a_machine_listed_hours_apart_with_the_same_review_passes() {
+        let machine = listing("model-1", "cc");
+        let check = listed_repeatedly(
+            &machine,
+            AT,
+            &[earlier(3 * 3600, slice::from_ref(&machine))],
+        );
+        assert_eq!(check.status, Status::Pass);
+        assert_eq!(
+            check.detail,
+            "listed with the same review by 2 answers over 3.0 h within 24 hours"
+        );
+    }
+
+    #[test]
+    fn a_machine_seen_once_or_too_briefly_warns() {
+        let machine = listing("model-1", "cc");
+        let once = listed_repeatedly(
+            &machine,
+            AT,
+            &[earlier(3 * 3600, &[listing("model-2", "dd")])],
+        );
+        assert_eq!(once.status, Status::Warn);
+        assert_eq!(once.detail, "listed only by this answer within 24 hours");
+        let brief = listed_repeatedly(&machine, AT, &[earlier(3600, slice::from_ref(&machine))]);
+        assert_eq!(brief.status, Status::Warn);
+        assert!(
+            brief.detail.ends_with("the listings must span 2.0 h"),
+            "{}",
+            brief.detail
+        );
+    }
+
+    #[test]
+    fn a_listing_with_another_review_or_key_does_not_count() {
+        let machine = listing("model-1", "cc");
+        let mut changed = listing("model-1", "cc");
+        changed.checks[0].status = Status::Fail;
+        let other_key = listing("model-1", "ee");
+        let check = listed_repeatedly(
+            &machine,
+            AT,
+            &[
+                earlier(5 * 3600, &[changed]),
+                earlier(4 * 3600, &[other_key]),
+            ],
+        );
+        assert_eq!(check.status, Status::Warn);
+        assert!(
+            check
+                .detail
+                .ends_with("1 earlier answer(s) listed it with a different review"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn the_listing_decides_the_candidate_tier() {
+        let pass = |age| {
+            let machine = listing("model-1", "cc");
+            let earlier = [earlier(age, slice::from_ref(&machine))];
+            with_listing(machine, AT, &earlier)
+        };
+        let checks = |r: &review::Review| r.checks.iter().map(|c| c.id).collect::<Vec<_>>();
+        let repeated = pass(3 * 3600);
+        assert_eq!(checks(&repeated).last(), Some(&"listed_repeatedly"));
+        assert_eq!(repeated.tier, Tier::Affirming);
+        assert_eq!(
+            pass(600).tier,
+            Tier::Warning,
+            "seen too briefly warns, not none"
+        );
+    }
+
+    fn answer(model: &str, fetched_at: u64) -> Bundle {
+        Bundle {
+            host: HOST.into(),
+            model: model.into(),
+            fetched_at,
+            nonce: "00".repeat(32),
+            peer_spki_sha256: "aa".repeat(32),
+            report: "{}".into(),
+            collateral: Vec::new(),
+            candidates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn answers_stay_24_hours_in_their_directory() {
+        let dir = std::env::temp_dir().join(format!("sr-gateway-answers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save(&dir, &answer(MODEL, AT - MAX_AGE_SECS), AT - MAX_AGE_SECS).unwrap();
+        save(&dir, &answer(MODEL, AT - 3600), AT - 3600).unwrap();
+        let saved = save(&dir, &answer(MODEL, AT), AT).unwrap();
+        assert_eq!((saved.kept, saved.dropped), (vec![AT - 3600], 1));
+        let times: Vec<u64> = answers(&dir)
+            .unwrap()
+            .iter()
+            .map(|a| a.fetched_at)
+            .collect();
+        assert_eq!(times, [AT - 3600, AT]);
+        assert_eq!(
+            answers(&saved.path).unwrap().len(),
+            1,
+            "one saved answer reads too"
+        );
+        assert!(save(&dir, &answer("org/other", AT + 1), AT + 1).is_err());
+        assert!(save(&saved.path, &answer(MODEL, AT + 2), AT + 2).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -414,27 +705,14 @@ mod tests {
     }
 
     #[test]
-    fn direct_keys_are_recent_and_of_the_model() {
-        let at = 1_800_000_000;
-        let with_model = |instance, tls, fetched_at, model: &str| {
-            let mut b = bundle::sample(instance, tls, fetched_at);
-            let mut r: serde_json::Value = serde_json::from_str(&b.report).unwrap();
-            r["model_name"] = model.into();
-            b.report = r.to_string();
-            b
-        };
-        let bundles = [
-            with_model("a", "AA", at - 60, MODEL),
-            with_model("b", "bb", at - MAX_AGE_SECS, MODEL),
-            with_model("c", "cc", at, "org/other"),
-        ];
-        assert_eq!(direct_keys(&bundles, MODEL, at), ["aa".to_owned()].into());
-    }
-
-    #[test]
     fn model_name_is_checked_before_it_reaches_the_url() {
         assert!(url(MODEL, "00").is_ok());
         assert!(url("a&nonce=00", "00").is_err());
         assert!(url("", "00").is_err());
+    }
+
+    #[test]
+    fn the_default_route_is_the_model_through_the_gateway() {
+        assert_eq!(crate::gate::connect(ROUTE), (HOST, Some(MODEL)));
     }
 }

@@ -1,3 +1,5 @@
+use std::collections::{BTreeSet, HashMap};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,9 +44,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Fetch reports with fresh nonces until no new machine appears, and save one bundle per machine
+    /// Fetch reports from a direct model host with fresh nonces until no new machine appears, and save one bundle per machine
     Fetch {
-        #[arg(long, default_value = "glm-5-3-flash.completions.near.ai")]
+        /// The model host, e.g. `<model>.completions.near.ai`; through NEAR's gateway, use `gateway fetch`
+        #[arg(long)]
         host: String,
         /// Directory for `sweep.json` and one `machine-N.json` bundle per machine; machines of earlier sweeps stay for 24 hours
         #[arg(long)]
@@ -55,6 +58,9 @@ enum Command {
         /// Stop after this many fetches in a row reach no new machine
         #[arg(long, default_value_t = 4)]
         quiet: u32,
+        /// Saved `drift` output: keep fetching, up to `--tries`, until every machine it reached on this host is reached again
+        #[arg(long)]
+        expect: Option<PathBuf>,
     },
     /// Fetch the dstack OS image a bundle declares into the cache, checked against its hash
     Image {
@@ -78,6 +84,12 @@ enum Command {
     /// Review every machine of a fetch directory and write the next feed entry, unsigned
     Draft {
         sweep: PathBuf,
+        /// Saved `drift` output: refuse a bundle fetched before drift saw its machine change
+        #[arg(long)]
+        drift: Option<PathBuf>,
+        /// Leave out machines fetched this many hours ago or earlier
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u64).range(1..=24))]
+        max_age: u64,
         #[command(flatten)]
         feed: FeedArgs,
         #[command(flatten)]
@@ -90,6 +102,17 @@ enum Command {
         status: verdict::Tier,
         #[arg(long)]
         reason: String,
+        #[command(flatten)]
+        feed: FeedArgs,
+    },
+    /// Write an unsigned last entry for a host the feed reviews: status `none`, with why it ended
+    End {
+        host: String,
+        #[arg(long)]
+        reason: String,
+        /// The feed name clients use instead, e.g. `cloud-api.near.ai/z-ai/glm-5.3-flash`
+        #[arg(long)]
+        successor: Option<String>,
         #[command(flatten)]
         feed: FeedArgs,
     },
@@ -122,7 +145,7 @@ enum Command {
         #[command(flatten)]
         feed: FeedArgs,
     },
-    /// Fetch each unexpired verdict's host again, without a key, and report every reviewed machine whose workload changed
+    /// Fetch each unexpired verdict's host again, ended hosts aside, without a key, and report every reviewed machine whose workload or boot measurements changed
     Drift {
         #[command(flatten)]
         feed: FeedArgs,
@@ -132,6 +155,9 @@ enum Command {
         /// Stop after this many fetches in a row reach no new machine
         #[arg(long, default_value_t = 3)]
         quiet: u32,
+        /// Print the JSON on stdout even when it is a terminal
+        #[arg(long)]
+        json: bool,
     },
     /// Read the feed from its mirror and say whether a request to the host may be sent, and to which machines
     Gate {
@@ -142,8 +168,9 @@ enum Command {
     Ask {
         #[command(flatten)]
         gate: GateArgs,
-        #[arg(long, default_value = "z-ai/glm-5.3-flash")]
-        model: String,
+        /// The model to ask; a gateway route names its own, so this is needed only for a direct host
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long)]
         prompt: String,
     },
@@ -158,33 +185,28 @@ enum Command {
 enum GatewayCommand {
     /// Fetch the gateway's attestation answer with a fresh nonce, no API key, and the evidence it needs
     Fetch {
-        #[arg(long, default_value = "z-ai/glm-5.3-flash")]
+        #[arg(long, default_value = gateway::MODEL)]
         model: String,
-        /// File for the gateway bundle
+        /// Directory for the model's gateway answers, one `answer-<time>.json` each; answers stay for 24 hours
         #[arg(long)]
         out: PathBuf,
     },
     /// Fetch the dstack OS images the gateway and its candidates declare into the cache
     Image {
-        bundle: PathBuf,
+        /// A directory `gateway fetch` fills, for the images of every answer kept in it, or one saved answer
+        answers: PathBuf,
         #[command(flatten)]
         images: ImageArgs,
     },
-    /// Check a saved gateway bundle offline and print the review as JSON
+    /// Check the newest answer of a directory `gateway fetch` fills (or one saved answer) offline and print the review as JSON
     Check {
-        bundle: PathBuf,
-        /// Fetch directory of a direct sweep of the same model; without it no candidate counts as reached directly
-        #[arg(long)]
-        direct: Option<PathBuf>,
+        answers: PathBuf,
         #[command(flatten)]
         images: ImageArgs,
     },
-    /// Review a saved gateway bundle and write the next feed entry for its route, unsigned
+    /// Review the newest answer of a directory `gateway fetch` fills and write the next feed entry for its route, unsigned
     Draft {
-        bundle: PathBuf,
-        /// Fetch directory of a direct sweep of the same model
-        #[arg(long)]
-        direct: PathBuf,
+        answers: PathBuf,
         #[command(flatten)]
         feed: FeedArgs,
         #[command(flatten)]
@@ -194,8 +216,8 @@ enum GatewayCommand {
 
 #[derive(clap::Args)]
 struct GateArgs {
-    /// A direct host, or `cloud-api.near.ai/<model id>` for the route through NEAR's gateway
-    #[arg(long, default_value = "glm-5-3-flash.completions.near.ai")]
+    /// The feed name: `cloud-api.near.ai/<model id>` for the route through NEAR's gateway, or a direct host
+    #[arg(long, default_value = gateway::ROUTE)]
     host: String,
     /// The mirror contract's account, e.g. `<name>.testnet`
     #[arg(long)]
@@ -292,6 +314,62 @@ fn problems(bundle: &bundle::Bundle) -> String {
     }
 }
 
+/// The instance ids a saved `drift` output reached on `host`; none without one.
+fn expected(path: Option<&Path>, host: &str) -> Result<Vec<String>> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let saved = drift::read(path)?;
+    let entry = saved
+        .into_iter()
+        .find(|d| d.host == host)
+        .with_context(|| format!("{} has no drift for {host}", path.display()))?;
+    Ok(entry.reached)
+}
+
+/// Names each machine kept from an earlier sweep, with its age.
+fn kept(sweep: &bundle::Sweep, fresh: &[bundle::Bundle], now: u64) -> Result<()> {
+    let Some(last) = sweep.runs.last().map(|r| r.at) else {
+        return Ok(());
+    };
+    for b in fresh.iter().filter(|b| b.fetched_at < last) {
+        eprintln!(
+            "kept from an earlier sweep: {} fetched {} h ago",
+            b.machine()?.0,
+            now.saturating_sub(b.fetched_at) / 3600
+        );
+    }
+    Ok(())
+}
+
+/// Refuses bundles fetched before a drift run saw their machine change.
+fn outdated(drifts: &[drift::Saved], fresh: &[bundle::Bundle]) -> Result<()> {
+    let changed: HashMap<&str, u64> = drifts
+        .iter()
+        .flat_map(|d| {
+            d.changed_instances
+                .iter()
+                .map(move |id| (id.as_str(), d.at))
+        })
+        .collect();
+    let mut refused = Vec::new();
+    for b in fresh {
+        let instance = b.machine()?.0;
+        if changed
+            .get(instance.as_str())
+            .is_some_and(|at| b.fetched_at < *at)
+        {
+            refused.push(instance);
+        }
+    }
+    anyhow::ensure!(
+        refused.is_empty(),
+        "drift saw {} change after their bundles were fetched: fetch them again, or move the bundles aside",
+        refused.join(", ")
+    );
+    Ok(())
+}
+
 fn drafted(drafted: &feed::Drafted) {
     let path = &drafted.path;
     let sig = path.with_extension("sig");
@@ -317,11 +395,22 @@ async fn main() -> Result<()> {
             out,
             tries,
             quiet,
+            expect,
         } => {
             let at = now()?;
-            let (made, bundles) = fetch::sweep(&host, fetch::Coverage::new(tries, quiet)).await?;
+            let mut coverage =
+                fetch::Coverage::new(tries, quiet).expecting(expected(expect.as_deref(), &host)?);
+            let bundles = fetch::sweep(&host, &mut coverage).await?;
+            let made = coverage.tries();
             for b in &bundles {
                 eprintln!("{}: {}", b.peer_spki_sha256, problems(b));
+            }
+            let missing: Vec<&str> = coverage.missing().collect();
+            if !missing.is_empty() {
+                eprintln!(
+                    "not reached again in {made} fetch(es), though drift reached them: {}",
+                    missing.join(", ")
+                );
             }
             let run = bundle::Run { at, tries: made };
             let merged = bundle::Sweep::merge(&out, &host, run, &bundles, now()?)?;
@@ -357,6 +446,8 @@ async fn main() -> Result<()> {
         }
         Command::Draft {
             sweep,
+            drift,
+            max_age,
             feed,
             images,
         } => {
@@ -364,12 +455,18 @@ async fn main() -> Result<()> {
             let images = images.images()?;
             let now = now()?;
             let (sweep, bundles) = bundle::Sweep::read(&sweep)?;
-            let (fresh, stale): (Vec<_>, Vec<_>) = bundles.into_iter().partition(|b| b.fresh(now));
+            let oldest = now.saturating_sub(max_age * 60 * 60);
+            let (fresh, stale): (Vec<_>, Vec<_>) =
+                bundles.into_iter().partition(|b| b.fetched_at > oldest);
             if !stale.is_empty() {
                 eprintln!(
-                    "left out {} machine(s) fetched 24 hours ago or earlier",
+                    "left out {} machine(s) fetched {max_age} hours ago or earlier",
                     stale.len()
                 );
+            }
+            kept(&sweep, &fresh, now)?;
+            if let Some(path) = drift {
+                outdated(&drift::read(&path)?, &fresh)?;
             }
             let reviewed = fresh
                 .into_iter()
@@ -390,6 +487,17 @@ async fn main() -> Result<()> {
         } => {
             let feed = feed.open()?;
             let claims = feed.correction(seq, status, &reason, now()?)?;
+            drafted(&feed.write_draft(&claims)?);
+        }
+        Command::End {
+            host,
+            reason,
+            successor,
+            feed,
+        } => {
+            let feed = feed.open()?;
+            let ended = feed::Ended { reason, successor };
+            let claims = feed.end(&host, &ended, now()?)?;
             drafted(&feed.write_draft(&claims)?);
         }
         Command::Retire { kid, reason, feed } => {
@@ -423,29 +531,31 @@ async fn main() -> Result<()> {
                 "the mirror does not confirm this feed (see agree, locked, same_keys, standing)"
             );
         }
-        Command::Drift { feed, tries, quiet } => {
+        Command::Drift {
+            feed,
+            tries,
+            quiet,
+            json,
+        } => {
             let summary = feed.open()?.summary(now()?);
             let mut drifts = Vec::with_capacity(summary.current.len());
-            for current in summary.current.iter().filter(|c| !c.expired) {
-                let observed = drift::observe(current, fetch::Coverage::new(tries, quiet)).await?;
-                drifts.push(drift::compare(current, &observed));
-            }
-            println!("{}", serde_json::to_string_pretty(&drifts)?);
-            let changed: Vec<String> = drifts
+            for current in summary
+                .current
                 .iter()
-                .flat_map(|d| {
-                    d.changed().map(move |(scope, changes)| {
-                        format!("{} {scope}: {}", d.host, changes.join("; "))
-                    })
-                })
-                .collect();
-            for line in &changed {
-                eprintln!("{line}");
+                .filter(|c| !c.expired && c.ended.is_none())
+            {
+                let at = now()?;
+                let observed = drift::observe(current, fetch::Coverage::new(tries, quiet)).await?;
+                drifts.push(drift::compare(current, &observed, at));
             }
+            if json || !std::io::stdout().is_terminal() {
+                println!("{}", serde_json::to_string_pretty(&drifts)?);
+            }
+            eprint!("{}", style::Style::stderr().drift(&drifts));
+            let changed: usize = drifts.iter().map(|d| d.changed().count()).sum();
             anyhow::ensure!(
-                changed.is_empty(),
-                "{} reviewed machine(s) run another workload than their verdict recorded: a new review is due",
-                changed.len()
+                changed == 0,
+                "{changed} reviewed machine(s) changed since their verdict: a new review is due"
             );
         }
         Command::Gate { gate } => {
@@ -458,13 +568,14 @@ async fn main() -> Result<()> {
             prompt,
         } => {
             let (connect, routed) = gate::connect(&gate.host);
-            if let Some(routed) = routed {
-                anyhow::ensure!(
-                    routed == model,
-                    "the verdict for {} covers {routed}, not {model}",
-                    gate.host
-                );
-            }
+            let model = match (routed, model) {
+                (Some(routed), Some(model)) if routed != model => {
+                    anyhow::bail!("the verdict for {} covers {routed}, not {model}", gate.host)
+                }
+                (Some(routed), _) => routed.to_owned(),
+                (None, Some(model)) => model,
+                (None, None) => anyhow::bail!("--model is needed for the direct host {connect}"),
+            };
             let api_key = std::env::var("NEARAI_API_KEY")
                 .context("set NEARAI_API_KEY to your NEAR AI API key")?;
             let style = style::Style::stderr();
@@ -542,37 +653,39 @@ async fn gateway_command(command: GatewayCommand) -> Result<()> {
     match command {
         GatewayCommand::Fetch { model, out } => {
             let bundle = gateway::fetch(&model).await?;
-            bundle.write(&out)?;
+            let saved = gateway::save(&out, &bundle, now()?)?;
             eprintln!(
-                "{}: {} candidate machine(s); saved {}",
+                "{}: {} candidate listing(s); saved {}; {} earlier answer(s) kept, {} dropped (24 h old)",
                 bundle.peer_spki_sha256,
                 bundle.candidates.len(),
-                out.display()
+                saved.path.display(),
+                saved.kept.len(),
+                saved.dropped
             );
+            kept_answers(&saved.kept, bundle.fetched_at);
         }
-        GatewayCommand::Image { bundle, images } => {
+        GatewayCommand::Image { answers, images } => {
             let cache = images.cache()?;
-            for (name, hash) in gateway::Bundle::read(&bundle)?.images()? {
+            let mut wanted = BTreeSet::new();
+            for answer in gateway::answers(&answers)? {
+                wanted.extend(answer.images()?);
+            }
+            for (name, hash) in wanted {
                 let dir = image::fetch(&name, &hash, &cache).await?;
                 eprintln!("{name}: {}", dir.display());
             }
         }
-        GatewayCommand::Check {
-            bundle,
-            direct,
-            images,
-        } => {
-            let review = gateway_reviewed(&bundle, direct.as_deref(), &images)?;
+        GatewayCommand::Check { answers, images } => {
+            let review = gateway_reviewed(&answers, &images)?;
             println!("{}", serde_json::to_string_pretty(&review)?);
         }
         GatewayCommand::Draft {
-            bundle,
-            direct,
+            answers,
             feed,
             images,
         } => {
             let feed = feed.open()?;
-            let review = gateway_reviewed(&bundle, Some(&direct), &images)?;
+            let review = gateway_reviewed(&answers, &images)?;
             let claims = feed.gateway_verdict(&review, now()?)?;
             eprintln!(
                 "{}: status {}",
@@ -584,19 +697,35 @@ async fn gateway_command(command: GatewayCommand) -> Result<()> {
     Ok(())
 }
 
-fn gateway_reviewed(
-    bundle: &Path,
-    direct: Option<&Path>,
-    images: &ImageArgs,
-) -> Result<gateway::Review> {
-    let direct = direct
-        .map(|dir| bundle::Sweep::read(dir).map(|(_, bundles)| bundles))
-        .transpose()?;
-    gateway::review(
-        gateway::Bundle::read(bundle)?,
-        direct.as_deref(),
-        &images.images()?,
-    )
+/// Names each earlier answer with its age and the time it has left in the 24-hour window.
+fn kept_answers(kept: &[u64], at: u64) {
+    for &fetched_at in kept {
+        let age = at.saturating_sub(fetched_at);
+        eprintln!(
+            "kept: an answer fetched {:.1} h ago, {:.1} h left",
+            age as f64 / 3600.0,
+            bundle::MAX_AGE_SECS.saturating_sub(age) as f64 / 3600.0
+        );
+    }
+}
+
+/// Reviews the newest answer at `answers` and names, per candidate, how its listing counted.
+fn gateway_reviewed(answers: &Path, images: &ImageArgs) -> Result<gateway::Review> {
+    let review = gateway::review(gateway::answers(answers)?, &images.images()?)?;
+    kept_answers(&review.earlier, review.fetched_at);
+    for candidate in &review.candidates {
+        if let Some(check) = candidate
+            .checks
+            .iter()
+            .find(|c| c.id == "listed_repeatedly")
+        {
+            eprintln!(
+                "{}: {:?}, {}",
+                candidate.facts.instance_id, check.status, check.detail
+            );
+        }
+    }
+    Ok(review)
 }
 
 fn appendable(contract: &str, entry: &Path) {

@@ -97,6 +97,18 @@ pub fn decide(
         reasons.push("the feed has no verdict for this host".into());
         return Err(reasons);
     };
+    if let Some(ended) = &current.ended {
+        let instead = ended
+            .successor
+            .as_ref()
+            .map(|s| format!("; use {s}"))
+            .unwrap_or_default();
+        reasons.push(format!(
+            "entry {} ended this host: {}{instead}",
+            current.seq, ended.reason
+        ));
+        return Err(reasons);
+    }
     if current.expired {
         reasons.push(format!(
             "verdict {} expired at {}",
@@ -349,7 +361,7 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
-    use crate::feed::ModelKey;
+    use crate::feed::{Ended, ModelKey};
     use crate::verdict::Status;
 
     fn kids() -> Vec<String> {
@@ -387,6 +399,7 @@ mod tests {
             model_keys: Vec::new(),
             open: Vec::new(),
             machines: Vec::new(),
+            ended: None,
         }
     }
 
@@ -547,6 +560,31 @@ mod tests {
         assert_eq!(refused.len(), 4, "{refused:?}");
         let none = decide(&state(0, "kid", 2), &kids(), Some(&head(2)), None, LENIENT).unwrap_err();
         assert_eq!(none, ["the feed has no verdict for this host"]);
+    }
+
+    #[test]
+    fn an_ended_host_is_refused_with_its_successor() {
+        let ended = Current {
+            ended: Some(Ended {
+                reason: "served through the gateway only".into(),
+                successor: Some("cloud-api.near.ai/z-ai/glm-5.3-flash".into()),
+            }),
+            ..current(Tier::None, false)
+        };
+        let refused = decide(
+            &state(0, "kid", 2),
+            &kids(),
+            Some(&head(2)),
+            Some(&ended),
+            LENIENT,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused,
+            [
+                "entry 2 ended this host: served through the gateway only; use cloud-api.near.ai/z-ai/glm-5.3-flash"
+            ]
+        );
     }
 
     struct Server {

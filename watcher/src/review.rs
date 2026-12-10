@@ -217,6 +217,38 @@ pub fn machine(bundle: &Bundle, images: &Images, role: Role, extra: Vec<Check>) 
     })
 }
 
+/// A made-up candidate review whose checks all pass, for tests of what is built on reviews.
+#[cfg(test)]
+pub fn sample(instance_id: &str, tls_key: Option<String>, fetched_at: u64) -> Review {
+    Review {
+        watcher: "sealed-review-watcher/test",
+        host: "cloud-api.near.ai".into(),
+        fetched_at,
+        tier: Tier::None,
+        facts: Facts {
+            app_id: "sample-app".into(),
+            instance_id: instance_id.into(),
+            app_name: "sample".into(),
+            image: None,
+            os_image_hash: "00".repeat(32),
+            compose_hash: "00".repeat(32),
+            signing_key: format!("ed25519:{}", "00".repeat(32)),
+            tls_key,
+            mrtd: None,
+            rtmr: None,
+            ohttp: None,
+            kms: None,
+            key_provider_id: None,
+            workload: None,
+        },
+        checks: verdict::CANDIDATE
+            .iter()
+            .filter(|id| **id != "listed_repeatedly")
+            .map(|id| Check::new(5, id, Status::Pass, "test"))
+            .collect(),
+    }
+}
+
 /// Tests on a recorded NEAR bundle, built only where the bundle is present (see `build.rs`).
 #[cfg(all(test, saved_bundle))]
 mod tests;

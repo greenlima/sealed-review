@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::drift::Change;
 use crate::quote::appraise;
 use crate::report::ComposeManager;
 use crate::verdict::{Check, Status};
@@ -36,6 +37,7 @@ pub struct Workload {
 }
 
 const EVERY_SERVICE: &str = "*";
+pub const MANAGER: &str = "compose-manager";
 
 fn text<'a>(action: &'a Value, key: &str) -> Option<&'a str> {
     action.get(key).and_then(Value::as_str)
@@ -162,9 +164,9 @@ fn content<'a>(running: Option<&(&'a str, &'a Release)>) -> Option<(&'a str, Opt
     running.map(|(file, release)| (*file, release.sha256.as_deref()))
 }
 
-/// Each way `now` differs from `reviewed`, one line per transition with the services that made it.
+/// Each way `now` differs from `reviewed`, one per transition with the services that made it.
 /// A new tag or commit on the same file content is no change.
-pub fn changes(reviewed: &Workload, now: &Workload) -> Vec<String> {
+pub fn changes(reviewed: &Workload, now: &Workload) -> Vec<Change> {
     let (before, after) = (index(reviewed), index(now));
     let slots: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     let mut moved: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
@@ -184,17 +186,15 @@ pub fn changes(reviewed: &Workload, now: &Workload) -> Vec<String> {
             m.as_deref()
                 .map_or("none".to_owned(), |m| short(m).to_owned())
         };
-        format!(
-            "compose-manager: reviewed {}, now {}",
-            name(&reviewed.manager),
-            name(&now.manager)
-        )
+        Change::new(MANAGER, name(&reviewed.manager), name(&now.manager))
     });
     manager
         .into_iter()
-        .chain(moved.into_iter().map(|((from, to), services)| {
-            format!("[{}]: reviewed {from}, now {to}", services.join(", "))
-        }))
+        .chain(
+            moved
+                .into_iter()
+                .map(|((from, to), services)| Change::new(services.join(", "), from, to)),
+        )
         .collect()
 }
 
@@ -449,8 +449,8 @@ mod tests {
         assert_eq!(
             changes(&reviewed, &moved),
             vec![
-                "compose-manager: reviewed none, now cc".to_owned(),
-                "[r1, r2]: reviewed glm.yaml aaaa (v1), now glm.yaml bbbb (v3)".to_owned(),
+                Change::new(MANAGER, "none", "cc"),
+                Change::new("r1, r2", "glm.yaml aaaa (v1)", "glm.yaml bbbb (v3)"),
             ]
         );
     }

@@ -5,13 +5,19 @@ is the method: where this page and the code differ, the code decides and this pa
 
 ## What is reviewed
 
-A **host**: one model endpoint NEAR AI serves in a TEE. The watcher takes any host or model as an option;
-the feed covers GLM 5.3 Flash's direct endpoint, `glm-5-3-flash.completions.near.ai`, and the same model
-through NEAR's gateway (below). Each sweep first reads NEAR's endpoint registry (`completions.near.ai/endpoints`), which names
-the models each host serves. The watcher fetches its attestation report repeatedly, each time with a fresh 32-byte nonce, over TLS, and records the key of the
-TLS certificate that served it. A **machine** is identified by its instance id, the SHA-256 of its app
-compose and that TLS key, so a machine that changes any of the three counts as a new one. A verdict covers
-every machine reached in the last 24 hours, and nothing else: other machines may serve the same host.
+A **host**: one model endpoint NEAR AI serves in a TEE, either a route through NEAR's gateway (below) or a
+direct endpoint. The watcher takes any route, host or model as an option; the feed covers GLM 5.3 Flash
+through NEAR's gateway, `cloud-api.near.ai/z-ai/glm-5.3-flash`. It also covers the model's direct endpoint,
+`glm-5-3-flash.completions.near.ai`, until NEAR's direct endpoints end on 18 December 2026; a last signed
+entry for the direct host then says so (see "Ending a host").
+
+A **machine** is identified by its instance id, the SHA-256 of its app compose and the TLS key its report
+binds, so a machine that changes any of the three counts as a new one. A verdict covers the machines its
+evidence shows, all from the last 24 hours, and nothing else: other machines may serve the same model.
+
+On a direct host, each sweep first reads NEAR's endpoint registry (`completions.near.ai/endpoints`), which
+names the models each host serves. It then fetches the host's attestation report repeatedly, each time with
+a fresh 32-byte nonce, over TLS, and records the key of the TLS certificate that served it.
 
 ## The checks, link by link
 
@@ -35,7 +41,7 @@ trust is built, from the CPU to the keys.
 | | `ohttp_key_bound` | An offered OHTTP key is signed by the bound signing key. Absent when no OHTTP key is offered. |
 | 5 Configuration | `config_measured`* | MRCONFIGID carries the SHA-256 of the app compose. |
 | | `rtmr3_events`* | Every application event digest recomputes, and the compose and OS image events match the report. |
-| | `model_registered`* | The model the report names is one NEAR's registry, read in the same sweep, lists for the host. A host the registry omits fails; a bundle without the registry is `unknown`. The name is the machine's own claim, outside the quote: this catches a host serving another model, not a machine that lies. |
+| | `model_registered`* | On a direct host: the model the report names is one NEAR's registry, read in the same sweep, lists for the host. A host the registry omits fails; a bundle without the registry is `unknown`. The name is the machine's own claim, outside the quote: this catches a host serving another model, not a machine that lies. |
 | 6 Image provenance | — | Not checked yet: who built each container image, and from which source. |
 | 7 Runtime changes | `launcher_log_bound`* | The launcher's action log recomputes to its hash, carries our nonce and is quoted by the same machine. The verdict records the workload the log leaves running (below). |
 | 8 GPUs | `gpu`* | NVIDIA's attestation service affirms every declared GPU with our nonce; its tokens are verified locally against pinned NVIDIA keys and each GPU's claims are read. |
@@ -54,11 +60,14 @@ since, its deployment file, that file's SHA-256, and the tag and commit it came 
 compose project, so a service belongs to the last file that started it; a service the log never stops stays
 listed.
 
-`watcher drift` fetches each unexpired verdict's host again and compares every machine it reaches with the
-machine of the same instance in the verdict. A service now running from another file or another file content,
-or another compose-manager image, is a change, and the command fails: the verdict no longer describes what
-serves requests, and a new review is due. A new tag on the same file content is no change. Machines the fetch
-reaches that no verdict reviewed are listed; the gate refuses their TLS keys anyway. The daily check runs it
+`watcher drift` fetches each unexpired verdict's host again, except ended hosts, and compares every machine
+it reaches with the machine of the same instance in the verdict, the gateway machine included. A service now running from another file or another file content,
+another compose-manager image, another compose, OS image or boot measurement (MRTD, RTMR0–3) is a change,
+and the command fails: the verdict no longer describes what serves requests, and a new review is due. It
+says what each change amounts to, for example "new kernel", or "restarted" when only RTMR3 moved. A new tag
+on the same file content is no change. Machines the fetch reaches that no verdict reviewed are listed, and
+one that boots and runs exactly like a reviewed machine but for RTMR3, which holds the instance id, is
+named as its replica; the gate refuses their TLS keys anyway. The daily check runs it
 from GitHub's runners, whose addresses are known: a change it finds is real, but "unchanged" from there is not
 proof, since a provider could answer those addresses differently. Each signing session runs it again from
 elsewhere. The gate itself does not yet compare workloads per request.
@@ -88,30 +97,45 @@ candidate model machines, each bound to the same nonce.
   every image must be pinned by digest (otherwise it fails), and a service with the Docker socket or
   running privileged warns, since it can start containers that no log records.
 - **Each candidate** gets the full review of a directly reached machine, except `tls_bound`: the client has
-  no connection to it. Instead `reached_directly`* passes when the TLS key the candidate binds in its own
-  report belongs to a machine of the same model that a direct sweep reached within 24 hours, and
-  `model_requested`* passes when the candidate names the requested model.
-- **The route** is at most `warning`, whatever the machines' results: a client cannot see which machine
-  the gateway forwards a request to, and NEAR's documentation says the candidates are not an inventory of
-  those machines. Its status is otherwise the worst of the gateway's and the candidates', and `none` if
-  the answer has no candidate. Response signatures are not checked yet; a streamed answer is signed by the
-  gateway only.
+  no connection to it. Instead `listed_repeatedly`* passes when gateway answers fetched at least 2 hours
+  apart, all within 24 hours, list the same machine (instance id, compose and the TLS key its report
+  binds) with the same review; a candidate listed by one answer only, or within a shorter span, warns, and
+  its detail says how many answers listed it. `model_requested`* passes when the candidate names the
+  requested model.
+- **The route** is at most `warning`, whatever the machines' results (`forwarding_observable`): a client
+  cannot see which machine the gateway forwards a request to, nor check that the candidates are every
+  machine it may forward to. On 19 November 2026, for example, the gateway's answers stopped listing a
+  machine that still served the same model on NEAR's long-context host; whether the gateway still
+  forwarded to it, no client could tell. The route's status is otherwise the worst
+  of the gateway's and the candidates', and `none` if the answer has no candidate. Response signatures
+  are not checked yet; a streamed answer is signed by the gateway only.
+
+The answers a gateway entry rests on are released with it, the newest reviewed and the earlier ones
+named in `sr_scope.earlier_answers`, so `watcher gateway check` reruns the review offline.
 
 ### The two routes, step by step
 
 From the client's connection to the answer, as [NEAR's verification
 docs](https://docs.near.ai/cloud/verification/cloud-api/gateway-attestation.md) describe the gateway and as
-the watcher checks it.
+the watcher checks it. The direct route ends with NEAR's direct endpoints on 18 December 2026; its column
+stays for the entries that reviewed it.
 
-| Step | Direct | Through the gateway | What a verdict says |
+| Step | Direct (until 18 Dec 2026) | Through the gateway | What a verdict says |
 | --- | --- | --- | --- |
 | A. The client's connection | TLS ends in the model machine, whose report binds its key | TLS ends in the gateway machine, whose report binds its key; no model machine's | `tls_bound`; the gate pins that key |
 | B. The gateway machine | — | its own quote, OS image, measurements and compose | the gateway checks above |
 | C. Gateway to model machine | — | the gateway checks a model machine itself and chooses it | not observable by any client; this caps the route at `warning` |
-| D. Model machine evidence | the report of the machine on the connection | candidate reports, which [NEAR says](https://docs.near.ai/cloud/verification/cloud-api/model-attestations.md) are not an inventory of the machines behind the gateway | full checks; each candidate must be a machine reached directly |
-| E. Who can read the prompt | the model machine | the gateway too, unless the client [encrypts end to end](https://docs.near.ai/cloud/guides/e2ee-chat-completions.md) to a model key | `watcher ask` always encrypts through the gateway (below) |
-| F. Who wrote the answer | a [response signature](https://docs.near.ai/cloud/verification/cloud-api/response-signatures.md) by the model's key, shared by every machine of the model | a model signature, or the gateway's, which is the default for streamed answers and binds to the gateway only | not checked yet |
+| D. Model machine evidence | the report of the machine on the connection | candidate reports, which no client can check are every machine behind the gateway | full checks; each candidate must be listed alike by answers 2 hours apart |
+| E. Who can read the prompt | the model machine | the gateway too, unless the client [encrypts end to end](https://docs.near.ai/cloud/guides/e2ee-chat-completions.md) to a model key | `watcher ask` always encrypts through the gateway, with version 2, which a changed gateway can get around (below) |
+| F. Who wrote the answer | a [response signature](https://docs.near.ai/cloud/verification/cloud-api/response-signatures.md) by the model's key, which several machines hold: the candidates of one answer give the same key | a model signature, or the gateway's, which is the default for streamed answers and binds to the gateway only | not checked yet |
 | G. Where the attested chain ends | the model machine | the model machine for NEAR's own models; NEAR's "Incognito" models run at their provider, outside a TEE | only NEAR's own model machines are reviewed |
+
+### Ending a host
+
+When a host stops serving, its last entry says so: `watcher end` drafts an entry with status `none` that
+reviews no machine and carries `sr_scope.ended`, the reason and, if there is one, the host that replaces
+it. An end is never corrected; a later verdict for the host replaces it. Ended hosts leave the daily
+expiry check and `drift`, and the gate refuses them, naming the successor.
 
 ## What a verdict is
 
@@ -120,7 +144,10 @@ with a key generated and held on a hardware security key, with one section per m
 its sequence number and the SHA-256 of the previous entry, so removing or changing an entry breaks the
 chain. Signatures are low-S, so each entry has exactly one valid encoding.
 
-- **Expiry:** three days after the oldest fetch it rests on. Evidence 24 hours old or older is not used.
+- **Expiry:** three days after the oldest fetch it reviews. For a gateway entry that is its newest
+  answer: the earlier answers only confirm that the candidates were listed, so the oldest evidence behind
+  a gateway entry may be up to four days old when it expires. Evidence 24 hours old or older is not used.
+  An end entry expires like any other, but its host is no longer checked for expiry.
 - **Corrections:** a mistake is corrected by a new signed entry that names the one it corrects; the
   original stays in the feed.
 - **Keys:** two P-256 keys, each generated on its own YubiKey, which needs its PIN and a touch for every
@@ -132,19 +159,25 @@ chain. Signatures are low-S, so each entry has exactly one valid encoding.
 ## What passing the gate means
 
 `watcher gate` passes a request only if the host's current verdict, after corrections, is unexpired and
-`affirming` (or `warning`, if the caller asks for it). `watcher ask` then sends the request only over a
-connection whose server key is one of the machines the verdict reviewed, checked during the TLS handshake,
+`affirming` (or `warning`, if the caller asks for it), and refuses an ended host. `watcher gate` and
+`watcher ask` default to the gateway route of GLM 5.3 Flash. `watcher ask` then sends the request only
+over a connection whose server key is one of the machines the verdict reviewed, checked during the TLS handshake,
 before any request byte is sent. For a gateway route the only such key is the gateway machine's, since the
 client never connects to a candidate, so a gateway route passes only with `warning` accepted.
 
 Through the gateway, `watcher ask` also encrypts the prompt end to end, with NEAR's encryption (version 2:
 X25519, HKDF-SHA256, XChaCha20-Poly1305), to the model key of a candidate in the verdict whose key is bound
-to its quote (`signer_bound`) and which was reached directly; without such a candidate the gate refuses.
-The gateway then relays ciphertext, and an answer that does not decrypt to the request's fresh key is
-refused. This hides the prompt and the answer from the gateway machine. It does not hide which model is
-asked, the sizes or the timing; it does not show which machine wrote the answer, since the gateway sees the
-key the answer is encrypted to; and every machine of the model holds the same key, including machines the
-verdict did not review.
+to its quote (`signer_bound`) and which answers 2 hours apart listed alike (`listed_repeatedly`; in
+entries written before 0.2.0, `reached_directly`); without such a candidate the gate refuses. The gateway
+then relays ciphertext, and an answer that does not decrypt to the request's fresh key is refused. This
+hides the prompt and the answer from a gateway machine that relays them as published. Version 2 does not
+bind that fresh key to the request, so a changed gateway could replace it, read the answer and re-encrypt it
+to the client's key, which still decrypts; it could also add engine options that return the prompt's token
+IDs. NEAR's versions 3 and 4 close both, and `ask` moves to version 4 in a later release. It does not hide
+which model is asked, the sizes
+or the timing; it does not show which machine wrote the answer, since the gateway sees the key the answer
+is encrypted to; and machines of the model share that key, the candidates of one answer included, so
+machines the verdict did not review may hold it too.
 
 ## What a verdict does not say
 
@@ -159,13 +192,17 @@ verdict did not review.
 - That the GPUs are attached to this machine beyond a shared nonce: NVIDIA's evidence is not bound to a
   specific CPU or VM, and [TEE.fail](https://tee.fail/) passed NVIDIA's attestation with genuine GPU evidence
   relayed from another machine. Nor that machines not reached by our fetches are configured the same way.
+- That a quote cannot be forged if P-256 can. Intel's attestation certificates, from the Intel SGX Root CA down
+  to the machine's PCK certificate, are all ECDSA P-256, which is not post-quantum and which
+  [Chrome](https://blog.google/security/keeping-https-connections-safe-in-chrome/) stops trusting for
+  certificate authorities from 15 March 2027. If P-256 signatures can be forged, so can a quote that verifies
+  as up to date, and no verifier, ours included, can tell.
 
 ## Independence
 
 No reviewed provider pays for a review or a verdict. One possible exception is disclosed: this repository
-is an entry in NEAR's hackathon, whose prizes NEAR pays, and NEAR is a provider the feed reviews. If the
-entry wins a prize, its amount is fixed by the organisers' published rules and does not depend on any
-verdict.
+began as an entry in NEAR's hackathon (November 2026), whose prizes NEAR pays, and NEAR is a provider the
+feed reviews. The entry was not selected for the final, and no prize depends on any verdict.
 
 Before a provider's first verdict that shows a warning or a failure, the provider is told privately and
 given 7 days. If users face a risk they can act on now, the verdict is published at once and the provider

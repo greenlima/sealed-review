@@ -17,7 +17,8 @@ use crate::verdict::{Check, Status, Tier};
 
 pub const PROFILE: &str = "tag:ietf.org,2026:rats/ear#04";
 pub const POLICY: &str = "sealed-review/near-dstack/1";
-/// An entry expires three days after the oldest fetch it rests on.
+/// An entry expires three days after the oldest fetch it reviews: for a gateway entry, its newest
+/// answer, since the earlier answers only confirm the candidates' listings.
 pub const LIFETIME_SECS: u64 = 3 * 24 * 60 * 60;
 const ALG: &str = "ES256";
 const DEVELOPER: &str = "sealed-review";
@@ -227,8 +228,27 @@ struct GatewayScope<'a> {
     model: &'a str,
     /// The gateway machine and each candidate.
     machines: usize,
+    /// Fetch times of the earlier answers within 24 hours whose listings the candidates were counted
+    /// against; each is part of the entry's evidence.
+    earlier_answers: &'a [u64],
     route: &'a [Check],
     not_reviewed: [&'a str; 4],
+}
+
+/// Why a host's verdicts stop. Its last entry carries this, status `none` and no machine; a later
+/// verdict for the host replaces it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ended {
+    pub reason: String,
+    /// The feed name a client uses instead, such as a gateway route for the same model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct EndScope<'a> {
+    host: &'a str,
+    ended: &'a Ended,
 }
 
 /// The signed claims a feed check reads; everything else in an entry is for its consumers.
@@ -257,6 +277,7 @@ struct Verdict {
     exp: u64,
     submods: BTreeMap<String, MachineRef>,
     route: Vec<CheckRef>,
+    ended: Option<Ended>,
 }
 
 impl Head {
@@ -289,12 +310,21 @@ impl Head {
             sr_feed.corrects.is_some() || iat <= exp,
             "the entry expires before it is issued"
         );
+        ensure!(
+            scope.ended.is_none()
+                || (status == Tier::None
+                    && submods.is_empty()
+                    && scope.route.is_empty()
+                    && sr_feed.corrects.is_none()),
+            "an ended host's last entry has status none, reviews no machine and corrects nothing"
+        );
         let verdict = Verdict {
             host: scope.host,
             status,
             exp,
             submods,
             route: scope.route,
+            ended: scope.ended,
         };
         Ok((sr_feed, Body::Verdict(verdict)))
     }
@@ -305,6 +335,8 @@ struct HostOnly {
     host: String,
     #[serde(default)]
     route: Vec<CheckRef>,
+    #[serde(default)]
+    ended: Option<Ended>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -321,6 +353,8 @@ struct SignerOnly {
     instance_id: Option<String>,
     #[serde(default)]
     workload: Option<Workload>,
+    #[serde(flatten)]
+    boot: Boot,
 }
 
 #[derive(Debug, Deserialize)]
@@ -338,21 +372,28 @@ struct CheckRef {
     detail: String,
 }
 
-/// Checks a candidate's key must pass before a client encrypts to it.
-const MODEL_KEY_CHECKS: [&str; 2] = ["signer_bound", "reached_directly"];
+/// The check a candidate's key must pass before a client encrypts to it.
+const MODEL_KEY_BOUND: &str = "signer_bound";
+
+/// One of these must pass too: the candidate was seen more than once, as `listed_repeatedly`, or
+/// as `reached_directly` in entries written while NEAR still served the model directly.
+const MODEL_KEY_SEEN: [&str; 2] = ["listed_repeatedly", "reached_directly"];
 
 impl MachineRef {
-    /// The Ed25519 key of a gateway candidate whose binding and direct match passed.
+    fn passed(&self, id: &str) -> bool {
+        self.ear_verifier_claims
+            .checks
+            .iter()
+            .any(|c| c.id == id && c.status == Status::Pass)
+    }
+
+    /// The Ed25519 key of a gateway candidate whose binding passed and which was seen more than once.
     fn model_key(&self, label: &str) -> Option<ModelKey> {
         if !label.starts_with("candidate/") {
             return None;
         }
-        let passed = MODEL_KEY_CHECKS.iter().all(|id| {
-            self.ear_verifier_claims
-                .checks
-                .iter()
-                .any(|c| c.id == *id && c.status == Status::Pass)
-        });
+        let passed =
+            self.passed(MODEL_KEY_BOUND) && MODEL_KEY_SEEN.iter().any(|id| self.passed(id));
         let key = self
             .ear_attester_claims
             .signing_key
@@ -416,6 +457,9 @@ pub struct Current {
     pub open: Vec<OpenCheck>,
     /// Each machine the verdict reviewed, with the workload it ran then.
     pub machines: Vec<Reviewed>,
+    /// Set when the host's last entry ended it: the expiry check, `drift` and the gate skip it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -425,6 +469,27 @@ pub struct Reviewed {
     pub instance_id: Option<String>,
     /// Absent in entries written before workloads were recorded, and for a machine without a launcher.
     pub workload: Option<Workload>,
+    pub boot: Boot,
+}
+
+/// What a machine booted: its compose and OS image, and its TD measurements. A field is absent
+/// when the entry or the quote did not record it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Boot {
+    #[serde(default)]
+    pub compose_hash: Option<String>,
+    #[serde(default)]
+    pub os_image_hash: Option<String>,
+    #[serde(default)]
+    pub mrtd: Option<String>,
+    #[serde(default)]
+    pub rtmr: Option<[String; 4]>,
+}
+
+impl Boot {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -586,9 +651,15 @@ impl Feed {
             (Body::Retire(r), _) => self.retirable(&r.kid, &kid)?,
             (Body::Verdict(v), Some(c)) => {
                 ensure!(c.seq < seq, "entry {seq} corrects a later entry");
+                let target = self.verdict_at(c.seq)?;
                 ensure!(
-                    self.verdict_at(c.seq)?.host == v.host,
+                    target.host == v.host,
                     "a correction must name an entry of the same host"
+                );
+                ensure!(
+                    target.ended.is_none(),
+                    "entry {} ends its host and is not corrected; a new verdict for the host replaces it",
+                    c.seq
                 );
             }
             (Body::Verdict(_), None) => {}
@@ -788,6 +859,7 @@ impl Feed {
                 connect: &review.host,
                 model: &review.model,
                 machines: 1 + review.candidates.len(),
+                earlier_answers: &review.earlier,
                 route: &review.route,
                 not_reviewed: GATEWAY_NOT_REVIEWED,
             },
@@ -837,6 +909,41 @@ impl Feed {
                 }),
                 ..self.next_link()
             },
+        };
+        Ok(serde_json::to_value(ear)?)
+    }
+
+    /// The host's latest verdict, corrections aside.
+    fn latest(&self, host: &str) -> Option<&Verdict> {
+        self.entries.iter().rev().find_map(|e| match &e.body {
+            Body::Verdict(v) if v.host == host && e.link.corrects.is_none() => Some(v),
+            _ => None,
+        })
+    }
+
+    /// The last entry of a host the feed reviews, status `none`, saying why its verdicts stop.
+    pub fn end(&self, host: &str, ended: &Ended, now: u64) -> Result<Value> {
+        ensure!(!ended.reason.trim().is_empty(), "an end needs a reason");
+        ensure!(
+            ended.successor.as_deref() != Some(host),
+            "a host cannot succeed itself"
+        );
+        let latest = self
+            .latest(host)
+            .with_context(|| format!("the feed has no verdict for {host}"))?;
+        ensure!(latest.ended.is_none(), "{host} has already ended");
+        let ear = Ear {
+            eat_profile: PROFILE,
+            iat: now,
+            exp: now + LIFETIME_SECS,
+            ear_verifier_id: VerifierId {
+                developer: DEVELOPER,
+                build: BUILD,
+            },
+            ear_status: Tier::None,
+            submods: BTreeMap::new(),
+            sr_feed: self.next_link(),
+            sr_scope: EndScope { host, ended },
         };
         Ok(serde_json::to_value(ear)?)
     }
@@ -937,8 +1044,10 @@ impl Feed {
                                 scope: label.clone(),
                                 instance_id: m.ear_attester_claims.instance_id.clone(),
                                 workload: m.ear_attester_claims.workload.clone(),
+                                boot: m.ear_attester_claims.boot.clone(),
                             })
                             .collect(),
+                        ended: v.ended.clone(),
                     },
                 );
                 continue;
@@ -1206,7 +1315,7 @@ mod tests {
         review.facts.tls_key = tls;
         review.facts.signing_key = format!("ed25519:{}", instance.len().to_string().repeat(64));
         review.tier = Tier::Warning;
-        review.checks = ["signer_bound", "reached_directly"]
+        review.checks = ["signer_bound", "listed_repeatedly"]
             .map(|id| Check::new(5, id, Status::Pass, "test"))
             .into();
         review
@@ -1215,7 +1324,7 @@ mod tests {
     fn gateway_review(fetched_at: u64) -> gateway::Review {
         let machine = |instance: &str, tls: Option<String>| candidate(instance, tls, fetched_at);
         let mut unmatched = machine("model-two", Some("dd".repeat(32)));
-        unmatched.checks[1].status = Status::Unknown;
+        unmatched.checks[1].status = Status::Warn;
         gateway::Review {
             watcher: "sealed-review-watcher/test",
             host: "cloud-api.near.ai".into(),
@@ -1230,6 +1339,7 @@ mod tests {
                 Status::Warn,
                 "not visible",
             )],
+            earlier: vec![fetched_at - 3 * 3600],
             gateway: machine("gateway-1", Some("aa".repeat(32))),
             candidates: vec![machine("model-1", Some("cc".repeat(32))), unmatched],
         }
@@ -1244,6 +1354,10 @@ mod tests {
             .gateway_verdict(&gateway_review(f.now - 60), f.now)
             .unwrap();
         assert_eq!(claims["sr_scope"]["connect"], "cloud-api.near.ai");
+        assert_eq!(
+            claims["sr_scope"]["earlier_answers"],
+            serde_json::json!([f.now - 60 - 3 * 3600])
+        );
         f.append(&claims);
         let summary = f.feed().unwrap().summary(f.now);
         let current = &summary.current[0];
@@ -1256,7 +1370,7 @@ mod tests {
                 key: "7".repeat(64),
                 status: Tier::Warning,
             }],
-            "only the candidate whose key is bound and reached directly"
+            "only the candidate whose key is bound and listed repeatedly"
         );
         let open: Vec<(&str, &str, Status)> = current
             .open
@@ -1266,12 +1380,30 @@ mod tests {
         assert_eq!(
             open,
             [
-                ("candidate", "reached_directly", Status::Unknown),
+                ("candidate", "listed_repeatedly", Status::Warn),
                 ("route", "forwarding_observable", Status::Warn),
             ],
             "every check that did not pass, the route's own included"
         );
         assert_eq!(current.open[1].detail, "not visible");
+    }
+
+    #[test]
+    fn an_entry_reviewed_against_direct_sweeps_keeps_its_model_key() {
+        let f = Fixture::new("gateway-direct");
+        let mut review = gateway_review(f.now - 60);
+        for candidate in &mut review.candidates {
+            candidate.checks[1].id = "reached_directly";
+        }
+        let claims = f.feed().unwrap().gateway_verdict(&review, f.now).unwrap();
+        f.append(&claims);
+        let summary = f.feed().unwrap().summary(f.now);
+        let keys: Vec<&str> = summary.current[0]
+            .model_keys
+            .iter()
+            .map(|k| k.key.as_str())
+            .collect();
+        assert_eq!(keys, ["7".repeat(64)]);
     }
 
     #[test]
@@ -1469,6 +1601,67 @@ mod tests {
             (current.seq, current.status, current.corrected_by),
             (1, Tier::Contraindicated, Some(2))
         );
+    }
+
+    fn ended(successor: Option<&str>) -> Ended {
+        Ended {
+            reason: "the provider stopped serving the model directly".into(),
+            successor: successor.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn an_ended_host_keeps_a_signed_last_entry() {
+        let f = Fixture::new("end");
+        f.append(&f.verdict());
+        let route = "cloud-api.near.ai/z-ai/glm-5.3-flash";
+        let end = ended(Some(route));
+        let claims = f.feed().unwrap().end(&f.sweep.host, &end, f.now).unwrap();
+        assert_eq!(claims["sr_scope"]["ended"]["successor"], route);
+        f.append(&claims);
+        let current = &f.feed().unwrap().summary(f.now).current[0];
+        assert_eq!((current.seq, current.status), (2, Tier::None));
+        assert_eq!(current.ended.as_ref(), Some(&end));
+        assert!(current.tls_keys.is_empty() && current.machines.is_empty());
+        f.append(&f.verdict());
+        let current = &f.feed().unwrap().summary(f.now).current[0];
+        assert_eq!(
+            (current.seq, current.ended.as_ref()),
+            (3, None),
+            "a new verdict replaces the end"
+        );
+    }
+
+    #[test]
+    fn an_end_needs_a_verdict_to_end_and_stays_as_signed() {
+        let f = Fixture::new("end-refused");
+        let host = f.sweep.host.clone();
+        let refused =
+            |feed: &Feed, claims: &Value| format!("{:#}", feed.write_draft(claims).err().unwrap());
+        assert!(f.feed().unwrap().end(&host, &ended(None), f.now).is_err());
+        f.append(&f.verdict());
+        let feed = f.feed().unwrap();
+        let blank = Ended {
+            reason: " ".into(),
+            successor: None,
+        };
+        assert!(feed.end(&host, &blank, f.now).is_err());
+        assert!(feed.end(&host, &ended(Some(&host)), f.now).is_err());
+        let mut rated = feed.end(&host, &ended(None), f.now).unwrap();
+        rated["ear_status"] = "warning".into();
+        assert!(refused(&feed, &rated).contains("status none"));
+
+        f.append(&feed.end(&host, &ended(None), f.now).unwrap());
+        let feed = f.feed().unwrap();
+        let again = format!("{:#}", feed.end(&host, &ended(None), f.now).unwrap_err());
+        assert!(again.contains("already ended"), "{again}");
+        let mut correction = feed.correction(2, Tier::Warning, "resumed", f.now).unwrap();
+        assert!(refused(&feed, &correction).contains("corrects nothing"));
+        correction["sr_scope"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ended");
+        assert!(refused(&feed, &correction).contains("is not corrected"));
     }
 
     #[test]

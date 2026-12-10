@@ -4,7 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use dcap_qvl::collateral::{CollateralClient, INTEL_PCS_URL, PHALA_PCCS_URL, TcbEvaluationDataSet};
 use der::{Decode, Encode};
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::StatusCode;
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, RETRY_AFTER};
 use reqwest::tls::TlsInfo;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -19,6 +20,9 @@ const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 pub const USER_AGENT: &str = concat!("sealed-review-watcher/", env!("CARGO_PKG_VERSION"));
 const NRAS_GPU: &str = "https://nras.attestation.nvidia.com/v3/attest/gpu";
 const NRAS_JWKS: &str = "https://nras.attestation.nvidia.com/.well-known/jwks.json";
+const RATE_LIMIT_RETRIES: u32 = 3;
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const COLLATERAL: [(Source, Stream); 3] = [
     (Source::Intel, Stream::Standard),
     (Source::Intel, Stream::Early),
@@ -30,13 +34,15 @@ struct Jwks {
     keys: Vec<Jwk>,
 }
 
-/// When a sweep stops: after `max` fetches, or after `quiet` fetches in a row that found no new machine.
+/// When a sweep stops: after `max` fetches, or after `quiet` fetches in a row that found no new
+/// machine once every expected instance has been reached.
 pub struct Coverage {
     max: u32,
     quiet: u32,
     tries: u32,
     unchanged: u32,
     seen: HashSet<Machine>,
+    expected: HashSet<String>,
 }
 
 impl Coverage {
@@ -47,19 +53,36 @@ impl Coverage {
             tries: 0,
             unchanged: 0,
             seen: HashSet::new(),
+            expected: HashSet::new(),
         }
+    }
+
+    /// Keeps sweeping, up to `max`, until each of these instance ids is reached.
+    pub fn expecting(mut self, instance_ids: impl IntoIterator<Item = String>) -> Self {
+        self.expected.extend(instance_ids);
+        self
+    }
+
+    pub fn tries(&self) -> u32 {
+        self.tries
+    }
+
+    /// The expected instance ids not reached yet.
+    pub fn missing(&self) -> impl Iterator<Item = &str> {
+        self.expected.iter().map(String::as_str)
     }
 
     /// Records one fetch; true when it reached a machine not seen before.
     fn observe(&mut self, machine: Machine) -> bool {
         self.tries += 1;
+        self.expected.remove(&machine.0);
         let new = self.seen.insert(machine);
         self.unchanged = if new { 0 } else { self.unchanged + 1 };
         new
     }
 
     fn done(&self) -> bool {
-        self.tries >= self.max || self.unchanged >= self.quiet
+        self.tries >= self.max || (self.unchanged >= self.quiet && self.expected.is_empty())
     }
 }
 
@@ -81,7 +104,7 @@ impl Observed {
 /// Fetches NEAR's registry once, then reports until `coverage` stops, and completes a bundle for
 /// each machine reached. No connection is reused: a load balancer keeps a kept-alive connection on
 /// one machine.
-pub async fn sweep(host: &str, mut coverage: Coverage) -> Result<(u32, Vec<Bundle>)> {
+pub async fn sweep(host: &str, coverage: &mut Coverage) -> Result<Vec<Bundle>> {
     let client = client()?;
     let registry = registry::fetch(&client)
         .await
@@ -94,7 +117,7 @@ pub async fn sweep(host: &str, mut coverage: Coverage) -> Result<(u32, Vec<Bundl
             bundles.push(complete(&client, host, observed, registry.clone()).await?);
         }
     }
-    Ok((coverage.tries, bundles))
+    Ok(bundles)
 }
 
 /// Reports alone, until `coverage` stops: one per machine reached, without collateral or GPU evidence.
@@ -190,7 +213,41 @@ async fn report(client: &reqwest::Client, host: &str, nonce: &str) -> Result<(St
     let url = format!(
         "https://{host}/v1/attestation/report?signing_algo=ed25519&nonce={nonce}&include_tls_fingerprint=true"
     );
-    body_and_peer(client.get(url).send().await?.error_for_status()?).await
+    body_and_peer(send_rate_limited(|| client.get(&url), host).await?).await
+}
+
+/// Sends the request, waiting out at most `RATE_LIMIT_RETRIES` answers of HTTP 429 as their
+/// `Retry-After` asks (capped), so a rate limit is reported apart from an unreachable host.
+pub async fn send_rate_limited(
+    request: impl Fn() -> reqwest::RequestBuilder,
+    host: &str,
+) -> Result<reqwest::Response> {
+    for attempt in 0..=RATE_LIMIT_RETRIES {
+        let response = request()
+            .send()
+            .await
+            .with_context(|| format!("{host} unreachable"))?;
+        if response.status() != StatusCode::TOO_MANY_REQUESTS {
+            return Ok(response.error_for_status()?);
+        }
+        if attempt < RATE_LIMIT_RETRIES {
+            tokio::time::sleep(retry_after(response.headers())).await;
+        }
+    }
+    bail!(
+        "{host} rate-limited: HTTP 429 on {} tries",
+        RATE_LIMIT_RETRIES + 1
+    )
+}
+
+/// The wait an HTTP 429 asks for in seconds, capped; a date or a missing header waits the default.
+fn retry_after(headers: &HeaderMap) -> Duration {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_RETRY_AFTER, Duration::from_secs)
+        .min(MAX_RETRY_AFTER)
 }
 
 /// The body and the SHA-256 of the SPKI of the certificate on the connection that returned it.
@@ -309,6 +366,47 @@ mod tests {
     fn stops_at_max() {
         let seq = (0..20).map(|i| machine(&i.to_string(), "k"));
         assert_eq!(run(Coverage::new(12, 4), seq), (12, 12));
+    }
+
+    fn headers(retry_after: &str) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        map.insert(RETRY_AFTER, retry_after.parse().unwrap());
+        map
+    }
+
+    #[test]
+    fn retry_after_seconds_are_capped() {
+        assert_eq!(retry_after(&headers("7")), Duration::from_secs(7));
+        assert_eq!(retry_after(&headers("3600")), MAX_RETRY_AFTER);
+    }
+
+    #[test]
+    fn retry_after_date_or_missing_waits_the_default() {
+        assert_eq!(
+            retry_after(&headers("Wed, 21 Oct 2026 07:28:00 GMT")),
+            DEFAULT_RETRY_AFTER
+        );
+        assert_eq!(retry_after(&HeaderMap::new()), DEFAULT_RETRY_AFTER);
+    }
+
+    #[test]
+    fn an_expected_machine_keeps_the_sweep_going() {
+        let seq = ["a", "a", "a", "a", "a", "b", "a"].map(|i| machine(i, "k"));
+        let coverage = Coverage::new(12, 2).expecting(["b".to_owned()]);
+        assert_eq!(run(coverage, seq), (7, 2));
+    }
+
+    #[test]
+    fn an_expected_machine_not_reached_stops_at_max() {
+        let mut coverage = Coverage::new(5, 2).expecting(["b".to_owned()]);
+        for _ in 0..10 {
+            if coverage.done() {
+                break;
+            }
+            coverage.observe(machine("a", "k"));
+        }
+        assert_eq!(coverage.tries(), 5);
+        assert_eq!(coverage.missing().collect::<Vec<_>>(), ["b"]);
     }
 
     #[test]

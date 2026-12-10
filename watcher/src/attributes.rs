@@ -35,13 +35,17 @@ const XFAM_PT: u64 = bit(8);
 const XFAM_LBR: u64 = bit(15);
 
 /// XFAM observed per dstack OS image (`os_image_hash`), until release records carry it.
-const RECORDED_XFAM: [(&str, u64); 2] = [
+const RECORDED_XFAM: [(&str, u64); 3] = [
     (
         "91fd5d69ccee3e5ea4f2aeb8c9b632c4358c4ecfc29ba1aa6fb1e402af209829",
         0x602e7,
     ),
     (
         "8db40cb23008d6213668b5816702d100b37b859a8a5bfd18d938ae3a1b3715bd",
+        0x602e7,
+    ),
+    (
+        "3bb7d262416f47db06855d7b7cf7d380538747206014b3c0adcddfef9b7c4ef2",
         0x602e7,
     ),
 ];
@@ -212,6 +216,13 @@ mod tests {
         let recorded =
             recorded_xfam("91FD5D69CCEE3E5EA4F2AEB8C9B632C4358C4ECFC29BA1AA6FB1E402AF209829");
         assert_eq!(xfam_check(NEAR_XFAM, recorded).status, Status::Pass);
+    }
+
+    #[test]
+    fn xfam_recorded_for_dstack_0_5_15() {
+        let recorded =
+            recorded_xfam("3bb7d262416f47db06855d7b7cf7d380538747206014b3c0adcddfef9b7c4ef2");
+        assert_eq!(recorded, Some(NEAR_XFAM));
     }
 
     #[test]
