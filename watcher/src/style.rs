@@ -7,8 +7,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::drift::{Change, Drift, Seen};
-use crate::feed::OpenCheck;
-use crate::gate::{Pass, scope_name};
+use crate::feed::{Current, METHOD, OpenCheck, Summary};
+use crate::gate::{Pass, Refusal, Signer, scope_name};
+use crate::mirror::{Report, Standing, State};
 use crate::verdict::{Status, Tier};
 
 /// 256-colour codes, so the colours do not depend on the terminal's scheme.
@@ -67,12 +68,7 @@ impl Style {
     }
 
     fn tier(self, tier: Tier) -> String {
-        let (code, name) = match tier {
-            Tier::Affirming => (GREEN, "affirming"),
-            Tier::Warning => (YELLOW, "warning"),
-            Tier::Contraindicated => (RED, "contraindicated"),
-            Tier::None => (MAGENTA, "none"),
-        };
+        let (code, name) = shade(tier);
         self.paint(code, name)
     }
 
@@ -117,10 +113,22 @@ impl Style {
             self.tier(pass.status),
             plural(machines)
         );
-        if pass.open.is_empty() {
-            return gate;
+        format!("{gate}{}", self.checks(&pass.open))
+    }
+
+    /// A refusal with every reason, then the checks the host's verdict did not pass.
+    pub fn refused(self, error: &anyhow::Error) -> String {
+        let open = error
+            .downcast_ref::<Refusal>()
+            .map_or(&[][..], |r| r.open.as_slice());
+        format!("{}\n{}", self.failed(error), self.checks(open))
+    }
+
+    fn checks(self, open: &[OpenCheck]) -> String {
+        if open.is_empty() {
+            return String::new();
         }
-        let count = pass.open.len();
+        let count = open.len();
         let intro = self.paint(
             DIM,
             &format!(
@@ -128,7 +136,7 @@ impl Style {
                 plural(count)
             ),
         );
-        format!("{gate}{intro}{}", self.table(&pass.open))
+        format!("{intro}{}", self.table(open))
     }
 
     fn table(self, open: &[OpenCheck]) -> String {
@@ -217,6 +225,23 @@ impl Style {
         out
     }
 
+    /// Who signed a stream, or why it carries no signature.
+    pub fn signed(self, signed: &anyhow::Result<Signer>) -> String {
+        let warn = self.paint(YELLOW, "▲");
+        match signed {
+            Ok(Signer::Model(key)) => format!(
+                "{} signed by model key {}",
+                self.ok(),
+                self.paint(CYAN, &key[..16])
+            ),
+            Ok(Signer::Gateway(key)) => format!(
+                "{warn} signed by the gateway only (key {}): it does not show which model wrote it",
+                self.paint(CYAN, &key[..16])
+            ),
+            Err(error) => format!("{warn} not signed: {error:#}"),
+        }
+    }
+
     /// The rule above the model's answer, naming the model.
     pub fn opening(self, model: &str) -> String {
         let title = format!("─── {model} ");
@@ -265,6 +290,209 @@ impl Style {
         };
         out.push_str(&result);
         out.push('\n');
+        out
+    }
+
+    /// `verify`'s summary: the feed's head and keys, then one line per host's current verdict.
+    pub fn verified(self, summary: &Summary, now: u64) -> String {
+        let head = summary.head.as_ref().map_or("no entries".to_owned(), |h| {
+            format!("head {} {}", h.seq, abbreviated(&h.sha256))
+        });
+        let keys: Vec<String> = summary
+            .keys
+            .iter()
+            .map(|k| match k.retired_by {
+                Some(seq) => format!("{} (retired by entry {seq})", short(&k.kid)),
+                None => short(&k.kid).to_owned(),
+            })
+            .collect();
+        let mut out = format!(
+            "{} {} · {head} · keys {}\n",
+            self.ok(),
+            self.paint(
+                BOLD,
+                &format!(
+                    "{} entr{} verified",
+                    summary.entries,
+                    if summary.entries == 1 { "y" } else { "ies" }
+                )
+            ),
+            keys.join(", ")
+        );
+        if summary.method > METHOD {
+            out.push_str(&format!(
+                "  {} method {} applies, which this build does not know; use a release that does\n",
+                self.paint(RED, "✗"),
+                summary.method
+            ));
+        }
+        if let Some(next) = &summary.method_next {
+            out.push_str(&format!(
+                "  {} method {} applies from {}: {}\n",
+                self.paint(YELLOW, "▲"),
+                next.version,
+                utc(next.from),
+                next.page
+            ));
+        }
+        if summary.current.is_empty() {
+            return out;
+        }
+        let host = summary
+            .current
+            .iter()
+            .map(|c| c.host.chars().count())
+            .chain(["host".len()])
+            .max()
+            .unwrap_or_default();
+        out.push_str(&self.paint(
+            DIM,
+            &format!(
+                "  {}  entry  {}  machines  open  expires\n",
+                pad("host", host),
+                pad("status", 15)
+            ),
+        ));
+        for c in &summary.current {
+            out.push_str(&format!(
+                "  {}  {:>5}  {}  {:>8}  {:>4}  {}\n",
+                pad(&c.host, host),
+                c.seq,
+                self.standing(c),
+                c.machines.len(),
+                c.open.len(),
+                self.expiry(c, now)
+            ));
+        }
+        out.push_str(&self.paint(
+            DIM,
+            "  --json prints each verdict's TLS and model keys, machines and open checks\n",
+        ));
+        out
+    }
+
+    fn standing(self, current: &Current) -> String {
+        if current.ended.is_some() {
+            return self.paint(DIM, &pad("ended", 15));
+        }
+        let (code, name) = shade(current.status);
+        self.paint(code, &pad(name, 15))
+    }
+
+    fn expiry(self, current: &Current, now: u64) -> String {
+        let unknown = match current.method > METHOD {
+            true => format!(" · method {}, unknown to this build", current.method),
+            false => String::new(),
+        };
+        let corrected = current
+            .corrected_by
+            .map(|seq| format!(" · corrected by entry {seq}"))
+            .unwrap_or_default()
+            + &unknown;
+        if let Some(ended) = &current.ended {
+            let instead = ended
+                .successor
+                .as_ref()
+                .map(|s| format!("; use {s}"))
+                .unwrap_or_default();
+            return self.paint(DIM, &format!("{}{instead}", ended.reason));
+        }
+        if current.expired {
+            return self.paint(RED, &format!("expired {}{corrected}", utc(current.exp)));
+        }
+        format!(
+            "{} (in {}){corrected}",
+            utc(current.exp),
+            left(current.exp.saturating_sub(now))
+        )
+    }
+
+    /// `mirror`'s summary: each provider's view, then agreement, lock, keys and standing.
+    pub fn mirror(self, report: &Report) -> String {
+        let bad = |text: &str| format!("  {} {text}\n", self.paint(RED, "✗"));
+        let good = |text: &str| format!("  {} {text}\n", self.ok());
+        let mut out = format!(
+            "{}  {}\n",
+            self.paint(BOLD, &report.contract),
+            self.paint(DIM, &format!("block {}", report.height))
+        );
+        let rpc = report
+            .providers
+            .iter()
+            .map(|p| p.rpc.len())
+            .max()
+            .unwrap_or_default();
+        for p in &report.providers {
+            match (&p.state, &p.error) {
+                (Some(state), _) => out.push_str(&good(&format!(
+                    "{}  head {} · {} access key{}",
+                    pad(&p.rpc, rpc),
+                    state.head.as_ref().map_or(0, |h| h.seq),
+                    state.keys,
+                    plural(state.keys)
+                ))),
+                (None, error) => out.push_str(&bad(&format!(
+                    "{}  {}",
+                    pad(&p.rpc, rpc),
+                    error.as_deref().unwrap_or("no answer")
+                ))),
+            }
+        }
+        if !report.agree {
+            out.push_str(&bad(
+                "the providers do not agree on the contract and its entries",
+            ));
+            return out;
+        }
+        let answered: Vec<&State> = report
+            .providers
+            .iter()
+            .filter_map(|p| p.state.as_ref())
+            .collect();
+        out.push_str(&good(&match answered.len() == report.providers.len() {
+            true => format!("all {} providers agree", answered.len()),
+            false => format!(
+                "{} of {} providers answered, and they agree",
+                answered.len(),
+                report.providers.len()
+            ),
+        }));
+        let keys = answered.first().map_or(0, |s| s.keys);
+        out.push_str(&match report.locked {
+            true => good("locked: no access key can change its code"),
+            false => bad(&format!(
+                "not locked: {keys} access key{} can change its code",
+                plural(keys)
+            )),
+        });
+        out.push_str(&match report.same_keys {
+            true => good("holds this feed's keys"),
+            false => bad("holds feed keys other than this feed's"),
+        });
+        out.push_str(&match &report.standing {
+            Some(Standing::InSync) => good("in sync with this feed"),
+            Some(Standing::Behind { missing }) => format!(
+                "  {} behind: entr{} {} not appended yet\n",
+                self.paint(YELLOW, "▲"),
+                if missing.len() == 1 { "y" } else { "ies" },
+                missing
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Some(Standing::Ahead { mirror, feed }) => bad(&format!(
+                "ahead: the mirror holds {mirror} entries, this feed {feed}; this feed is old or cut short"
+            )),
+            Some(Standing::Forked { seq }) => bad(&format!(
+                "forked: the mirror's entry {seq} is not this feed's"
+            )),
+            None => String::new(),
+        });
+        if report.ok {
+            out.push_str(&self.paint(GREEN, "✓ the mirror confirms this feed"));
+            out.push('\n');
+        }
         out
     }
 
@@ -319,36 +547,108 @@ impl Style {
             self.paint(code, &pad(mark, 14)),
             pad(&name, 18)
         );
-        let mut out = format!("{}\n", line.trim_end());
+        format!("{}\n{}", line.trim_end(), self.changes(changes, 6))
+    }
+
+    /// Each change on its own line, `before → after`, under a common column.
+    fn changes(self, changes: &[Change], indent: usize) -> String {
         let widest = changes
             .iter()
             .map(|c| c.what.chars().count())
             .max()
             .unwrap_or(0);
-        for c in changes {
-            out.push_str(&format!(
-                "      {}  {} → {}\n",
-                pad(&c.what, widest),
-                abbreviated(&c.reviewed),
-                self.paint(BOLD, &abbreviated(&c.now))
-            ));
+        changes
+            .iter()
+            .map(|c| {
+                format!(
+                    "{:indent$}{}  {} → {}\n",
+                    "",
+                    pad(&c.what, widest),
+                    abbreviated(&c.reviewed),
+                    self.paint(BOLD, &abbreviated(&c.now))
+                )
+            })
+            .collect()
+    }
+
+    /// What `gateway check --previous` found changed in the gateway's compose since the previous entry.
+    pub fn since(self, changes: &[Change]) -> String {
+        if changes.is_empty() {
+            return format!(
+                "{}\n",
+                self.paint(GREEN, "✓ the gateway's compose is the previous entry's")
+            );
         }
-        out
+        format!(
+            "{}\n{}{}\n",
+            self.paint(
+                YELLOW,
+                "▲ the gateway's compose changed since the previous entry:"
+            ),
+            self.changes(changes, 2),
+            self.paint(
+                DIM,
+                "a hash stands for a value too long to show; review each change before drafting, and name it in the entry's claims"
+            )
+        )
     }
 }
 
-/// A hash cut to its first 12 digits; any other value as it is.
+/// A hash, or an image's digest, cut to its first 12 digits; any other value as it is.
 fn abbreviated(value: &str) -> String {
-    let is_hash = value.len() >= 32 && value.chars().all(|c| c.is_ascii_hexdigit());
-    if is_hash {
-        format!("{}…", &value[..12])
-    } else {
-        value.to_owned()
+    let is_hash = |v: &str| v.len() >= 32 && v.chars().all(|c| c.is_ascii_hexdigit());
+    if is_hash(value) {
+        return format!("{}…", &value[..12]);
+    }
+    match value.split_once("@sha256:") {
+        Some((name, digest)) if is_hash(digest) => format!("{name}@sha256:{}…", &digest[..12]),
+        _ => value.to_owned(),
     }
 }
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
+}
+
+fn shade(tier: Tier) -> (&'static str, &'static str) {
+    match tier {
+        Tier::Affirming => (GREEN, "affirming"),
+        Tier::Warning => (YELLOW, "warning"),
+        Tier::Contraindicated => (RED, "contraindicated"),
+        Tier::None => (MAGENTA, "none"),
+    }
+}
+
+/// A feed key's id cut to its first 8 characters.
+fn short(kid: &str) -> &str {
+    kid.get(..8).unwrap_or(kid)
+}
+
+/// Seconds since the Unix epoch as a UTC date and time to the minute (Hinnant's civil-from-days).
+fn utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let minutes = secs % 86_400 / 60;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minutes / 60,
+        minutes % 60
+    )
+}
+
+fn left(secs: u64) -> String {
+    let hours = secs / 3_600;
+    match hours {
+        24.. => format!("{} d {} h", hours / 24, hours % 24),
+        _ => format!("{hours} h {} min", secs % 3_600 / 60),
+    }
 }
 
 fn label(status: Status) -> &'static str {
@@ -404,6 +704,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed::{Boot, Ended, HeadRef, KeyState, MethodNext, Reviewed};
+    use crate::mirror::{self, Provider, State};
 
     const PLAIN: Style = Style {
         color: false,
@@ -510,6 +812,263 @@ model.example  entry 7
         assert_eq!(wide.lines().nth(2).map(|l| l.chars().count()), Some(100));
     }
 
+    const EXP: u64 = 1_797_243_833;
+    const NOW: u64 = EXP - (2 * 86_400 + 18 * 3_600 + 5 * 60);
+
+    fn machines(n: usize) -> Vec<Reviewed> {
+        (0..n)
+            .map(|i| Reviewed {
+                scope: format!("candidate/{i}"),
+                instance_id: None,
+                workload: None,
+                boot: Boot::default(),
+                tls_key: None,
+            })
+            .collect()
+    }
+
+    fn verdict(host: &str, seq: u64, exp: u64, reviewed: usize, open: usize) -> Current {
+        Current {
+            host: host.into(),
+            seq,
+            method: 1,
+            status: Tier::Warning,
+            exp,
+            expired: exp <= NOW,
+            corrected_by: None,
+            tls_keys: vec!["aa".into()],
+            model_keys: Vec::new(),
+            open: (0..open).map(|_| check("route", "nvswitch", "x")).collect(),
+            machines: machines(reviewed),
+            ended: None,
+        }
+    }
+
+    /// The saved feed's head on 11 Dec: entries 43 and 44, both keys, the gateway route first.
+    fn saved_feed() -> Summary {
+        Summary {
+            entries: 44,
+            head: Some(HeadRef {
+                seq: 44,
+                sha256: "93c861ebfc838072b7009ea297a24760a219e588414fe3140c4a631fe7684e77".into(),
+            }),
+            keys: vec![
+                KeyState {
+                    kid: "iit2a6pLyZ0vObtpjo4bYro9GsmIrXR-U1MbDS5j5eY".into(),
+                    retired_by: None,
+                },
+                KeyState {
+                    kid: "MQLw81quH7bKRZPW_GNiuWIylUf8IkQv9n38iWNv8DA".into(),
+                    retired_by: None,
+                },
+            ],
+            method: 1,
+            method_next: None,
+            current: vec![
+                verdict("cloud-api.near.ai/z-ai/glm-5.3-flash", 44, EXP, 3, 8),
+                verdict("glm-5-3-flash.completions.near.ai", 43, EXP - 214, 2, 4),
+            ],
+        }
+    }
+
+    #[test]
+    fn verify_summarises_each_host_on_one_line() {
+        let expected = "\
+✓ 44 entries verified · head 44 93c861ebfc83… · keys iit2a6pL, MQLw81qu
+  host                                  entry  status           machines  open  expires
+  cloud-api.near.ai/z-ai/glm-5.3-flash     44  warning                 3     8  2026-12-14 10:23 UTC (in 2 d 18 h)
+  glm-5-3-flash.completions.near.ai        43  warning                 2     4  2026-12-14 10:20 UTC (in 2 d 18 h)
+  --json prints each verdict's TLS and model keys, machines and open checks
+";
+        assert_eq!(PLAIN.verified(&saved_feed(), NOW), expected);
+    }
+
+    #[test]
+    fn verify_names_an_expired_corrected_or_ended_verdict() {
+        let mut summary = saved_feed();
+        summary.keys[1].retired_by = Some(45);
+        summary.current[0].expired = true;
+        summary.current[0].corrected_by = Some(46);
+        summary.current[1].ended = Some(Ended {
+            reason: "served through the gateway only".into(),
+            successor: Some("cloud-api.near.ai/z-ai/glm-5.3-flash".into()),
+        });
+        let out = PLAIN.verified(&summary, NOW);
+        assert!(
+            out.contains("keys iit2a6pL, MQLw81qu (retired by entry 45)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("expired 2026-12-14 10:23 UTC · corrected by entry 46"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "ended                   2     4  served through the gateway only; use cloud-api"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn verify_names_an_announced_or_unknown_method() {
+        let mut summary = saved_feed();
+        summary.method_next = Some(MethodNext {
+            version: 2,
+            from: EXP + 7 * 86_400,
+            page: "https://example.org/METHOD.md".into(),
+        });
+        let out = PLAIN.verified(&summary, NOW);
+        assert!(
+            out.contains(
+                "▲ method 2 applies from 2026-12-21 10:23 UTC: https://example.org/METHOD.md"
+            ),
+            "{out}"
+        );
+        summary.method = 2;
+        summary.method_next = None;
+        summary.current[0].method = 2;
+        let out = PLAIN.verified(&summary, NOW);
+        assert!(
+            out.contains("✗ method 2 applies, which this build does not know"),
+            "{out}"
+        );
+        assert!(
+            out.contains("(in 2 d 18 h) · method 2, unknown to this build"),
+            "{out}"
+        );
+    }
+
+    fn mirrored(head: u64, keys: usize) -> State {
+        State {
+            code_hash: "code".into(),
+            keys,
+            kids: vec!["kid".into()],
+            head: Some(mirror::Head {
+                seq: head,
+                sha256: "head".into(),
+            }),
+        }
+    }
+
+    fn report(standing: Option<Standing>, providers: Vec<Provider>) -> Report {
+        let agreed = standing.is_some();
+        Report {
+            contract: "sealed-review-feed.testnet".into(),
+            height: 123,
+            providers,
+            agree: agreed,
+            locked: agreed,
+            same_keys: agreed,
+            ok: standing == Some(Standing::InSync),
+            standing,
+        }
+    }
+
+    fn all() -> Vec<Provider> {
+        mirror::RPCS
+            .iter()
+            .map(|rpc| Provider::answered(rpc, Some(mirrored(44, 0)), None))
+            .collect()
+    }
+
+    #[test]
+    fn mirror_reads_in_one_screen() {
+        let expected = "\
+sealed-review-feed.testnet  block 123
+  ✓ test.rpc.fastnear.com     head 44 · 0 access keys
+  ✓ testnet-rpc.intea.rs      head 44 · 0 access keys
+  ✓ api.zan.top/near-testnet  head 44 · 0 access keys
+  ✓ all 3 providers agree
+  ✓ locked: no access key can change its code
+  ✓ holds this feed's keys
+  ✓ in sync with this feed
+✓ the mirror confirms this feed
+";
+        assert_eq!(
+            PLAIN.mirror(&report(Some(Standing::InSync), all())),
+            expected
+        );
+    }
+
+    #[test]
+    fn mirror_names_a_silent_provider_beside_two_that_agree() {
+        let mut providers = all();
+        providers[1] = Provider::answered(mirror::RPCS[1], None, Some("429 Too Many Requests"));
+        let out = PLAIN.mirror(&report(Some(Standing::InSync), providers));
+        assert!(
+            out.contains("  ✗ testnet-rpc.intea.rs      429 Too Many Requests\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  ✓ 2 of 3 providers answered, and they agree\n"),
+            "{out}"
+        );
+        assert!(out.ends_with("✓ the mirror confirms this feed\n"), "{out}");
+    }
+
+    #[test]
+    fn mirror_names_missing_entries_and_a_silent_provider() {
+        let behind = PLAIN.mirror(&report(
+            Some(Standing::Behind {
+                missing: vec![43, 44],
+            }),
+            all(),
+        ));
+        assert!(
+            behind.contains("▲ behind: entries 43, 44 not appended yet"),
+            "{behind}"
+        );
+        assert!(!behind.contains("confirms"), "{behind}");
+        let split = PLAIN.mirror(&report(
+            None,
+            vec![
+                Provider::answered(mirror::RPCS[0], Some(mirrored(44, 0)), None),
+                Provider::answered(mirror::RPCS[1], None, Some("timed out")),
+            ],
+        ));
+        assert!(
+            split.ends_with(
+                "  ✗ testnet-rpc.intea.rs   timed out\n  \
+                 ✗ the providers do not agree on the contract and its entries\n"
+            ),
+            "{split}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_checks_behind_it() {
+        let refusal = anyhow::Error::from(Refusal {
+            reasons: vec!["verdict 44 is \"warning\"; pass --accept warning to accept it".into()],
+            open: vec![check("route", "forwarding_observable", "not visible")],
+        });
+        let out = PLAIN.refused(&refusal);
+        assert!(
+            out.starts_with(
+                "✗ refused: verdict 44 is \"warning\"; pass --accept warning to accept it\n  \
+                 1 check did not pass; each is explained in METHOD.md\n┌"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("│ ▲ warn │ route   │ forwarding_observable │"),
+            "{out}"
+        );
+        let bare = PLAIN.refused(&anyhow::anyhow!(
+            "refused: the feed has no verdict for this host"
+        ));
+        assert_eq!(bare, "✗ refused: the feed has no verdict for this host\n");
+    }
+
+    #[test]
+    fn dates_read_in_utc() {
+        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc(951_782_400), "2000-02-29 00:00 UTC");
+        assert_eq!(utc(EXP), "2026-12-14 10:23 UTC");
+        assert_eq!(left(3_660), "1 h 1 min");
+        assert_eq!(left(90_000), "1 d 1 h");
+    }
+
     #[test]
     fn long_words_are_cut_and_short_ones_kept() {
         assert_eq!(wrap("aaaaaaa bb c", 3), ["aaa", "aaa", "a", "bb", "c"]);
@@ -531,5 +1090,29 @@ model.example  entry 7
              ✓ end-to-end encrypted to model key bb\n"
         );
         assert_eq!(PLAIN.opening("m").chars().count(), 82);
+    }
+
+    #[test]
+    fn the_gateway_compose_changes_read_with_short_digests() {
+        assert_eq!(
+            PLAIN.since(&[]),
+            "✓ the gateway's compose is the previous entry's\n"
+        );
+        let out = PLAIN.since(&[
+            Change::new("compose hash", "a1".repeat(32), "c8".repeat(32)),
+            Change::new(
+                "cloud-api image",
+                format!("org/api@sha256:{}", "d9".repeat(32)),
+                format!("org/api@sha256:{}", "ca".repeat(32)),
+            ),
+        ]);
+        assert!(
+            out.starts_with(
+                "▲ the gateway's compose changed since the previous entry:\n  \
+                 compose hash     a1a1a1a1a1a1… → c8c8c8c8c8c8…\n  \
+                 cloud-api image  org/api@sha256:d9d9d9d9d9d9… → org/api@sha256:cacacacacaca…\n"
+            ),
+            "{out}"
+        );
     }
 }

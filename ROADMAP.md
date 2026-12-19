@@ -1,29 +1,23 @@
 # Roadmap
 
-What the next releases add, in order. Releases after 0.3.0 depend on changes NEAR has announced, so they
-carry no dates; each release lists its changes in [CHANGELOG.md](CHANGELOG.md) when it ships, and every
+Countersign starts with NEAR AI, the first provider its feed reviews; the releases below deepen that
+review, and method version 2 extends it to other providers that serve models or run workloads in TEEs.
+What the next releases add, in order. Releases after the next one depend on changes NEAR has announced, so
+they carry no dates; each release lists its changes in [CHANGELOG.md](CHANGELOG.md) when it ships, and every
 feed entry names the release that drafted it.
 
-## Next: encryption version 4 (NEAR's gateway accepts it since 6 December 2026)
+## 0.4.0: post-quantum feed signatures (before 15 March 2027)
 
-- `watcher ask` speaks NEAR's end-to-end encryption version 4: the whole request in one authenticated
-  envelope, a stream accepted only after its authenticated end, no fallback to an older version; tested
-  against NEAR's vectors both ways.
-- `ask` checks a non-streamed answer's signature against the model key the verdict reviewed, requires a
-  model-signed answer and names the key that signed; a streamed answer is reported as signed by the
-  gateway only.
+- Each entry is also signed with ML-DSA-65, a post-quantum signature, beside its P-256 signature; from a
+  checkpoint entry on, the watcher and the gate require one signature of each type on every entry, key
+  changes included, so forging an entry takes breaking both.
+- SLH-DSA-SHA2-128s, a hash-based signature, is known from the start: once an entry adds one of its keys,
+  every later entry carries it too, so forging one also takes breaking SHA-256.
+- A new mirror contract checks every signature type on NEAR testnet and is locked the same way; for a time
+  it runs beside the locked one, both holding the same entries.
+- Earlier releases and the locked mirror read the new entries too, resting on P-256 alone.
 
-## 0.3.0
-
-- `watcher gateway check --previous` compares the gateway's compose with the previous gateway entry's
-  evidence (image digests, configs, services) before a draft.
-- Shorter output: `verify` as a summary with the full view behind `--full`, `append` printing the sequence
-  and transaction only, `ask`'s refusal naming the open checks, `mirror` in one screen.
-- The public check tells "a review is due" (expiry, drift) from "the feed is broken" (verify, mirror), and
-  runs four times a day.
-- The public check also builds the submitted tag and verifies the feed with it.
-
-## 0.4.0: an enforceable verdict (when NEAR ships per-instance model keys)
+## 0.5.0: an enforceable verdict (when NEAR ships per-instance model keys)
 
 - `gate` and `ask` encrypt only to the key of a machine the verdict reviewed, so a machine nobody reviewed
   cannot read the request, wherever the gateway forwards it; two machines presenting one key warn.
@@ -32,14 +26,12 @@ feed entry names the release that drafted it.
 - Recall: an entry that withdraws a reviewed file or image before the verdicts naming it expire, obeyed by
   every gate.
 
-## 0.5.0: ahead of NEAR's releases
+## 0.6.0: ahead of NEAR's releases
 
 - Staging images reviewed before they reach production, and each production digest compared with the
   one previewed.
 - `drift` compares each moved service's resolved definition, and reports "restarted, unchanged" apart from
   "changed".
-- Method version 2 begins: every entry names the method it follows, and a change of method is announced in
-  a signed entry before it applies.
 
 ## Later, in this order: method version 2
 
@@ -51,6 +43,8 @@ feed entry names the release that drafted it.
 - Key release judged, and answer signatures checked on every route.
 - Many models: the sealed models of NEAR's gateway catalog, grouped by machine, with per-machine profiles as
   data and coverage per model.
+- Other providers and resellers serving models in TEEs, starting with models that run on NEAR AI Cloud and
+  Phala machines.
 - A verdict class per entry, and our own client built reproducibly with signed provenance.
 - `1.0.0`: method version 2 published, announced in an entry signed on a YubiKey, with README, METHOD.md
   and the demo updated.

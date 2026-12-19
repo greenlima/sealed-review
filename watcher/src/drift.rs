@@ -23,6 +23,7 @@ const RTMR3: &str = "RTMR3 (application and runtime events)";
 /// Measurements the OS image determines, so a new image explains them.
 const FROM_IMAGE: [&str; 4] = [MRTD, RTMR0, RTMR1, RTMR2];
 const LAUNCHER_LOG: &str = "launcher log";
+const TLS_KEY: &str = "TLS key";
 
 /// One thing that differs from the verdict: what it is, as reviewed, and as reached now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -122,10 +123,12 @@ pub struct Observed {
     pub instance_id: String,
     pub workload: Option<Workload>,
     pub boot: Boot,
+    /// SHA-256 of the TLS key the report attests.
+    pub tls_key: Option<String>,
 }
 
 impl Observed {
-    fn read(role: &'static str, report: Report) -> Result<Self> {
+    pub fn read(role: &'static str, report: Report) -> Result<Self> {
         let boot = boot(&report)?;
         Ok(Self {
             role,
@@ -134,11 +137,21 @@ impl Observed {
                 .map(|m| launcher::workload(&m.actions)),
             instance_id: report.info.instance_id,
             boot,
+            tls_key: report
+                .tls_cert_fingerprint
+                .as_deref()
+                .map(str::to_ascii_lowercase),
         })
     }
 }
 
-fn boot(report: &Report) -> Result<Boot> {
+/// Another TLS key on a reviewed instance; a key the verdict or the report does not record is not compared.
+fn tls_change(reviewed: Option<&str>, now: Option<&str>) -> Option<Change> {
+    let (reviewed, now) = (reviewed?, now?);
+    (!reviewed.eq_ignore_ascii_case(now)).then(|| Change::new(TLS_KEY, reviewed, now))
+}
+
+pub fn boot(report: &Report) -> Result<Boot> {
     let quote = hex::decode(&report.intel_quote).context("intel_quote is not hex")?;
     let quote = Quote::parse(&quote).context("intel_quote does not parse")?;
     let td = quote.report.as_td10();
@@ -225,6 +238,7 @@ fn meaning(changes: &[Change]) -> Vec<String> {
         }
         RTMR3 => None,
         LAUNCHER_LOG => Some("the report carries no launcher log"),
+        TLS_KEY => Some("new TLS key: a gate holding this verdict refuses the machine"),
         MANAGER => Some("new compose-manager"),
         _ => Some("new workload"),
     });
@@ -267,6 +281,10 @@ fn seen(reviewed: &Reviewed, now: &Observed) -> Seen {
     changes.extend(workload_changes(
         reviewed.workload.as_ref(),
         now.workload.as_ref(),
+    ));
+    changes.extend(tls_change(
+        reviewed.tls_key.as_deref(),
+        now.tls_key.as_deref(),
     ));
     if changes.is_empty() {
         return Seen::Unchanged { scope };
@@ -360,6 +378,7 @@ mod tests {
             instance_id: Some(id.into()),
             workload,
             boot: Boot::default(),
+            tls_key: None,
         }
     }
 
@@ -369,6 +388,7 @@ mod tests {
             instance_id: id.into(),
             workload,
             boot: booted("c1", "a"),
+            tls_key: None,
         }
     }
 
@@ -376,6 +396,7 @@ mod tests {
         Current {
             host: "model.example".into(),
             seq: 3,
+            method: 1,
             status: Tier::Warning,
             exp: 0,
             expired: false,
@@ -549,5 +570,30 @@ mod tests {
             9,
         );
         assert_eq!(drift.machines, [Seen::Unchanged { scope: "a".into() }]);
+    }
+
+    #[test]
+    fn another_tls_key_on_the_same_instance_is_a_change() {
+        let mut machine = reviewed("a", "i1", Some(workload("s1")));
+        machine.boot = booted("c1", "a");
+        machine.tls_key = Some("aa".repeat(32));
+        let mut now = observed("i1", Some(workload("s1")));
+        now.tls_key = Some("BB".repeat(32));
+        let drift = compare(&current(vec![machine.clone()]), &[now], 9);
+        assert_eq!(
+            drift.machines,
+            [Seen::Changed {
+                scope: "a".into(),
+                means: vec!["new TLS key: a gate holding this verdict refuses the machine".into()],
+                changes: vec![Change::new(TLS_KEY, "aa".repeat(32), "BB".repeat(32))],
+            }]
+        );
+        let mut same = observed("i1", Some(workload("s1")));
+        same.tls_key = Some("AA".repeat(32));
+        let unrecorded = observed("i1", Some(workload("s1")));
+        for now in [same, unrecorded] {
+            let drift = compare(&current(vec![machine.clone()]), &[now], 9);
+            assert_eq!(drift.machines, [Seen::Unchanged { scope: "a".into() }]);
+        }
     }
 }

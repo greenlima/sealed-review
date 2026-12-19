@@ -1,25 +1,63 @@
-//! NEAR's end-to-end encryption, version 2: X25519 with Ed25519 keys, HKDF-SHA256 and
-//! XChaCha20-Poly1305. A field is hex of `ephemeral key (32) ‖ nonce (24) ‖ ciphertext and tag`.
+//! NEAR's end-to-end encryption, version 4, on the Ed25519 suite (`0x02`): the whole request in
+//! one padded frame sealed to the model key (X25519, HKDF-SHA256, XChaCha20-Poly1305), and each
+//! reply frame sealed with a key derived from the same exchange and a fresh salt, bound to the
+//! request's nonce, the frame's kind and its place in the stream.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use hkdf::Hkdf;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::Sha256;
 
-pub const VERSION: &str = "2";
+pub const VERSION: &str = "4";
+/// The endpoint every `ask` request goes to, bound into each frame.
+pub const PATH: &str = "/v1/chat/completions";
+const SUITE: u8 = 0x02;
 const INFO: &[u8] = b"ed25519_encryption";
+const REQUEST_DOMAIN: &[u8] = b"nearai-e2ee-request-v4";
+const RESPONSE_DOMAIN: &[u8] = b"nearai-e2ee-response-v4";
+const RESPONSE_KEY_DOMAIN: &[u8] = b"nearai-e2ee-response-key-v4";
+const FRAME_VERSION: u8 = 4;
+const REQUEST_HEADER: usize = 1 + 8 + 16 + 4;
+const REQUEST_BLOCK: usize = 256;
+const RESPONSE_BLOCK: usize = 64;
 const NONCE: usize = 24;
-/// Answer fields NEAR encrypts by default; `content` must be present.
-const ANSWER_FIELDS: [&str; 3] = ["content", "reasoning_content", "reasoning"];
+const SALT: usize = 16;
+const TAG: usize = 16;
+
+/// What a reply frame carries, bound into its AAD.
+#[derive(Clone, Copy)]
+enum Frame {
+    Response = 1,
+    Event = 2,
+    End = 3,
+    Abort = 4,
+}
 
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];
     getrandom::fill(&mut bytes).map_err(|e| anyhow!("no randomness: {e}"))?;
     Ok(bytes)
+}
+
+/// The Padme bucket for `len` bytes: the length's top bits only, so padding stays under 12%.
+fn padme(len: usize) -> usize {
+    if len <= 1 {
+        return len;
+    }
+    let e = (usize::BITS - 1 - len.leading_zeros()) as usize;
+    let s = (usize::BITS - e.leading_zeros()) as usize;
+    let mask = (1usize << e.saturating_sub(s)) - 1;
+    (len + mask) & !mask
+}
+
+fn padded(len: usize, block: usize) -> usize {
+    padme(len).max(block).next_multiple_of(block)
 }
 
 /// An Ed25519 public key as the X25519 key it encrypts to; low-order points are refused.
@@ -38,32 +76,71 @@ fn montgomery(ed25519_hex: &str) -> Result<MontgomeryPoint> {
     Ok(point.to_montgomery())
 }
 
-fn cipher(secret: &[u8; 32], peer: &MontgomeryPoint) -> Result<XChaCha20Poly1305> {
-    let shared = peer.mul_clamped(*secret);
-    ensure!(shared.0 != [0u8; 32], "the key exchange gave no secret");
+fn shared_secret(secret: &[u8; 32], peer: &MontgomeryPoint) -> Result<[u8; 32]> {
+    let shared = peer.mul_clamped(*secret).to_bytes();
+    ensure!(shared != [0u8; 32], "the key exchange gave no secret");
+    Ok(shared)
+}
+
+fn cipher(key: &[u8; 32]) -> XChaCha20Poly1305 {
+    XChaCha20Poly1305::new(key.into())
+}
+
+fn request_key(shared: &[u8; 32]) -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
-    Hkdf::<Sha256>::new(None, shared.as_bytes())
+    Hkdf::<Sha256>::new(None, shared)
         .expand(INFO, &mut key)
         .map_err(|_| anyhow!("key derivation failed"))?;
-    Ok(XChaCha20Poly1305::new(&key.into()))
+    Ok(key)
 }
 
-fn seal_with(
-    plain: &[u8],
-    model: &MontgomeryPoint,
-    ephemeral: &[u8; 32],
-    nonce: &[u8; NONCE],
-) -> Result<String> {
-    let sealed = cipher(ephemeral, model)?
-        .encrypt(XNonce::from_slice(nonce), plain)
-        .map_err(|_| anyhow!("encryption failed"))?;
-    let public = MontgomeryPoint::mul_base_clamped(*ephemeral);
-    Ok(hex::encode(
-        [public.as_bytes(), nonce.as_slice(), &sealed].concat(),
-    ))
+fn request_aad(reply_key: &[u8; 32], model: &str, stream: bool) -> Vec<u8> {
+    [
+        REQUEST_DOMAIN,
+        &[SUITE],
+        reply_key,
+        &[0],
+        PATH.as_bytes(),
+        &[0],
+        model.as_bytes(),
+        &[0, u8::from(stream)],
+    ]
+    .concat()
 }
 
-/// The client's side of one request: a fresh key the answer is encrypted to.
+fn request_frame(inner: &[u8], unix_secs: u64, request_nonce: &[u8; 16]) -> Result<Vec<u8>> {
+    let len = u32::try_from(inner.len()).context("the request is too large")?;
+    let mut frame = [
+        &[FRAME_VERSION],
+        unix_secs.to_be_bytes().as_slice(),
+        request_nonce,
+        &len.to_be_bytes(),
+        inner,
+    ]
+    .concat();
+    frame.resize(padded(REQUEST_HEADER + inner.len(), REQUEST_BLOCK), 0);
+    Ok(frame)
+}
+
+/// A reply frame's JSON, after checking its padding is canonical and zero.
+fn unpad(frame: &[u8]) -> Result<&[u8]> {
+    ensure!(frame.len() >= 4, "a reply frame is too short");
+    let len = u32::from_be_bytes(frame[..4].try_into()?) as usize;
+    let end = len
+        .checked_add(4)
+        .context("a reply frame's length overflows")?;
+    ensure!(
+        frame.len() == padded(end, RESPONSE_BLOCK),
+        "a reply frame's padding is not canonical"
+    );
+    ensure!(
+        frame[end..].iter().all(|&b| b == 0),
+        "a reply frame's padding is not zero"
+    );
+    Ok(&frame[4..end])
+}
+
+/// The client's side of one request: a fresh reply key, bound into every frame.
 pub struct Client {
     secret: [u8; 32],
     model: MontgomeryPoint,
@@ -80,13 +157,15 @@ impl Client {
         })
     }
 
+    fn reply_key(&self) -> [u8; 32] {
+        EdwardsPoint::mul_base_clamped(self.secret)
+            .compress()
+            .to_bytes()
+    }
+
     /// The client's Ed25519 public key, in hex, for `X-Client-Pub-Key`.
     pub fn public_key(&self) -> String {
-        hex::encode(
-            EdwardsPoint::mul_base_clamped(self.secret)
-                .compress()
-                .as_bytes(),
-        )
+        hex::encode(self.reply_key())
     }
 
     pub fn model_key(&self) -> &str {
@@ -104,108 +183,400 @@ impl Client {
         ]
     }
 
-    pub fn seal(&self, plain: &str) -> Result<String> {
-        seal_with(plain.as_bytes(), &self.model, &random()?, &random()?)
+    /// Seals a chat request, which names its `model` and may set `stream`, into the only outer
+    /// body version 4 allows (`model`, `encrypted_request`, `stream`), with what opens its reply.
+    pub fn seal(&self, request: &Value) -> Result<(Value, Opener)> {
+        let unix_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        self.seal_with(request, unix_secs, random()?, &random()?, &random()?)
     }
 
-    pub fn open(&self, field: &str) -> Result<String> {
-        let bytes = hex::decode(field).context("an encrypted field is not hex")?;
-        ensure!(bytes.len() > 32 + NONCE, "an encrypted field is too short");
-        let (public, rest) = bytes.split_at(32);
-        let (nonce, sealed) = rest.split_at(NONCE);
-        let peer = MontgomeryPoint(public.try_into()?);
-        let plain = cipher(&self.secret, &peer)?
-            .decrypt(XNonce::from_slice(nonce), sealed)
-            .map_err(|_| anyhow!("an encrypted field does not decrypt to our key"))?;
-        String::from_utf8(plain).context("a decrypted field is not text")
+    fn seal_with(
+        &self,
+        request: &Value,
+        unix_secs: u64,
+        request_nonce: [u8; 16],
+        ephemeral: &[u8; 32],
+        nonce: &[u8; NONCE],
+    ) -> Result<(Value, Opener)> {
+        let model = request["model"]
+            .as_str()
+            .context("the request names no model")?;
+        let stream = match request.get("stream") {
+            None => false,
+            Some(Value::Bool(stream)) => *stream,
+            Some(_) => bail!("the request's stream is neither true nor false"),
+        };
+        let shared = shared_secret(ephemeral, &self.model)?;
+        let reply_key = self.reply_key();
+        let frame = request_frame(&serde_json::to_vec(request)?, unix_secs, &request_nonce)?;
+        let aad = request_aad(&reply_key, model, stream);
+        let sealed = cipher(&request_key(&shared)?)
+            .encrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: &frame,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| anyhow!("encryption failed"))?;
+        let public = MontgomeryPoint::mul_base_clamped(*ephemeral);
+        let body = json!({
+            "model": model,
+            "encrypted_request": hex::encode([public.as_bytes(), nonce.as_slice(), &sealed].concat()),
+            "stream": stream,
+        });
+        Ok((
+            body,
+            Opener {
+                shared,
+                reply_key,
+                request_nonce,
+                stream,
+            },
+        ))
+    }
+}
+
+/// What opens the reply to one sealed request; the exchange's secret serves this request only.
+pub struct Opener {
+    shared: [u8; 32],
+    reply_key: [u8; 32],
+    request_nonce: [u8; 16],
+    stream: bool,
+}
+
+impl Opener {
+    fn response_key(&self, salt: &[u8; SALT]) -> Result<[u8; 32]> {
+        let info = [
+            RESPONSE_KEY_DOMAIN,
+            &[SUITE],
+            &self.reply_key,
+            &[0],
+            &self.request_nonce,
+        ]
+        .concat();
+        let mut key = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(salt), &self.shared)
+            .expand(&info, &mut key)
+            .map_err(|_| anyhow!("key derivation failed"))?;
+        Ok(key)
     }
 
-    /// Decrypts every encrypted field of each choice in place; an answer without encrypted
-    /// `content` is refused, so a plaintext answer never passes for an encrypted one.
-    pub fn open_answer(&self, answer: &mut Value) -> Result<()> {
-        let choices = answer["choices"]
-            .as_array_mut()
-            .context("the answer has no choices")?;
-        ensure!(!choices.is_empty(), "the answer has no choices");
-        for choice in choices {
-            let message = choice["message"]
-                .as_object_mut()
-                .context("a choice has no message")?;
-            if !message.get("content").is_some_and(Value::is_string) {
-                bail!("a choice has no encrypted content");
-            }
-            for field in ANSWER_FIELDS {
-                let Some(Value::String(sealed)) = message.get(field) else {
-                    continue;
-                };
-                let plain = self
-                    .open(sealed)
-                    .with_context(|| format!("field {field}"))?;
-                message.insert(field.into(), Value::String(plain));
-            }
+    fn response_aad(&self, salt: &[u8; SALT], frame: Frame, seq: u64, is_final: bool) -> Vec<u8> {
+        [
+            RESPONSE_DOMAIN,
+            &[SUITE],
+            &self.reply_key,
+            &[0],
+            &self.request_nonce,
+            &[0],
+            salt,
+            &[0],
+            PATH.as_bytes(),
+            &[0, u8::from(self.stream), 0, frame as u8, 0],
+            &seq.to_be_bytes(),
+            &[u8::from(is_final)],
+        ]
+        .concat()
+    }
+
+    /// One frame's JSON and the salt it came with; with `pinned`, a different salt is refused.
+    fn open(
+        &self,
+        sealed: &str,
+        frame: Frame,
+        seq: u64,
+        is_final: bool,
+        pinned: Option<&[u8; SALT]>,
+    ) -> Result<(Value, [u8; SALT])> {
+        let bytes = hex::decode(sealed).context("an encrypted frame is not hex")?;
+        ensure!(
+            bytes.len() >= SALT + NONCE + TAG,
+            "an encrypted frame is too short"
+        );
+        let (salt, rest) = bytes.split_at(SALT);
+        let salt: [u8; SALT] = salt.try_into()?;
+        if let Some(pinned) = pinned {
+            ensure!(&salt == pinned, "the reply's salt changed mid-stream");
         }
-        Ok(())
+        let (nonce, sealed) = rest.split_at(NONCE);
+        let aad = self.response_aad(&salt, frame, seq, is_final);
+        let plain = cipher(&self.response_key(&salt)?)
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: sealed,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| anyhow!("a reply frame does not decrypt for this request"))?;
+        let value = serde_json::from_slice(unpad(&plain)?).context("a reply frame is not JSON")?;
+        Ok((value, salt))
+    }
+
+    /// Opens a non-streamed answer from its `encrypted_response` alone, ignoring the outer
+    /// fields; an answer without one is refused, so a plaintext answer never passes.
+    pub fn open_answer(&self, answer: &Value) -> Result<Value> {
+        ensure!(!self.stream, "the request was streamed");
+        let sealed = answer["encrypted_response"]
+            .as_str()
+            .context("the answer is not encrypted: no encrypted_response")?;
+        Ok(self.open(sealed, Frame::Response, 0, true, None)?.0)
+    }
+
+    /// Opens a streamed answer's events in order, each the JSON of one SSE `data:` line before
+    /// `[DONE]`: the salt pinned from the first, the stream accepted only once its authenticated
+    /// end counts every event; an abort, a plaintext event or a missing end is refused.
+    pub fn open_stream<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<Vec<Value>> {
+        ensure!(self.stream, "the request was not streamed");
+        let mut opened = Vec::new();
+        let mut salt = None;
+        let mut events = events.into_iter();
+        while let Some(event) = events.next() {
+            let seq = opened.len() as u64;
+            if let Some(sealed) = event["encrypted_event"].as_str() {
+                let (chunk, got) = self.open(sealed, Frame::Event, seq, false, salt.as_ref())?;
+                salt = Some(got);
+                opened.push(chunk);
+                continue;
+            }
+            if let Some(sealed) = event["encrypted_end"].as_str() {
+                let (end, _) = self.open(sealed, Frame::End, seq, true, salt.as_ref())?;
+                ensure!(
+                    end["chunk_count"].as_u64() == Some(seq),
+                    "the stream's end counts {} events, {seq} arrived",
+                    end["chunk_count"]
+                );
+                ensure!(events.next().is_none(), "events followed the stream's end");
+                return Ok(opened);
+            }
+            if let Some(sealed) = event["encrypted_abort"].as_str() {
+                let (abort, _) = self.open(sealed, Frame::Abort, seq, true, salt.as_ref())?;
+                bail!(
+                    "the model stopped the stream after {seq} events: {}",
+                    abort["error"]
+                );
+            }
+            bail!("a stream event is not encrypted");
+        }
+        bail!("the stream ended without its authenticated end")
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use sha2::{Digest, Sha512};
 
     use super::*;
 
-    const MODEL_KEY: &str = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
-    /// From NEAR's reference algorithm (PyNaCl and cryptography), with fixed randomness.
-    const REQUEST: &str = "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20333333333333333333333333333333333333333333333333954b8e4658e2e63245ddf4565c65e4c226f9183c154da9845a2f2e99112d3b0703751fc3bf9449865e69d2602f69";
-    const CLIENT_KEY: &str = "3b0c3c072fd35b1e72ab89e860d81cf2eaea737a3796510b8c9985c43a7329c8";
-    const ANSWER: &str = "38ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c676666666666666666666666666666666666666666666666669e215848d75fac03636d592c0cbc98d015f5b3f6b4d3";
+    /// NEAR's shared version 4 vectors (MIT, `e2ee-v4.LICENSE` beside them).
+    const VECTORS: &str = include_str!("../tests/fixtures/e2ee-v4.json");
+
+    fn vectors() -> Value {
+        serde_json::from_str(VECTORS).unwrap()
+    }
+
+    fn suite() -> Value {
+        vectors()["suites"]["ed25519"].clone()
+    }
+
+    fn bytes<const N: usize>(value: &Value) -> [u8; N] {
+        hex::decode(value.as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    /// The X25519 scalar of an Ed25519 seed, as NEAR's model side derives it.
+    fn scalar(seed: &Value) -> [u8; 32] {
+        Sha512::digest(bytes::<32>(seed))[..32].try_into().unwrap()
+    }
+
+    /// The model's side of a request: the exchange's secret and the inner request, after the
+    /// frame's version, padding and length are checked as NEAR's proxy checks them.
+    fn model_open(sealed: &str, aad: &[u8]) -> ([u8; 32], u64, [u8; 16], Value) {
+        let blob = hex::decode(sealed).unwrap();
+        let (public, rest) = blob.split_at(32);
+        let (nonce, sealed) = rest.split_at(NONCE);
+        let peer = MontgomeryPoint(public.try_into().unwrap());
+        let shared = shared_secret(&scalar(&suite()["model_private_key_hex"]), &peer).unwrap();
+        let frame = cipher(&request_key(&shared).unwrap())
+            .decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad })
+            .unwrap();
+        assert_eq!(frame[0], FRAME_VERSION);
+        let len = u32::from_be_bytes(frame[25..29].try_into().unwrap()) as usize;
+        assert_eq!(frame.len(), padded(REQUEST_HEADER + len, REQUEST_BLOCK));
+        assert!(frame[REQUEST_HEADER + len..].iter().all(|&b| b == 0));
+        (
+            shared,
+            u64::from_be_bytes(frame[1..9].try_into().unwrap()),
+            frame[9..25].try_into().unwrap(),
+            serde_json::from_slice(&frame[REQUEST_HEADER..REQUEST_HEADER + len]).unwrap(),
+        )
+    }
 
     fn client() -> Client {
+        let suite = suite();
         Client {
-            secret: [0x44; 32],
-            model: montgomery(MODEL_KEY).unwrap(),
-            model_key: MODEL_KEY.into(),
+            secret: scalar(&suite["client_private_key_hex"]),
+            model: montgomery(suite["model_public_key_hex"].as_str().unwrap()).unwrap(),
+            model_key: suite["model_public_key_hex"].as_str().unwrap().into(),
+        }
+    }
+
+    fn opener(request: &str, stream: bool) -> Opener {
+        let suite = suite();
+        Opener {
+            shared: bytes(&suite[request]["shared_secret_hex"]),
+            reply_key: bytes(&suite["canonical_reply_public_key_hex"]),
+            request_nonce: bytes(&suite["request_nonce_hex"]),
+            stream,
+        }
+    }
+
+    fn sealed(field: &str, entry: &Value) -> Value {
+        json!({ field: entry["ciphertext_hex"] })
+    }
+
+    #[test]
+    fn padding_matches_the_vectors() {
+        for case in vectors()["padme_cases"].as_array().unwrap() {
+            let input = case["input"].as_u64().unwrap() as usize;
+            assert_eq!(padme(input) as u64, case["padme"].as_u64().unwrap());
+            let request = padded(input, REQUEST_BLOCK) as u64;
+            assert_eq!(request, case["req_padded"].as_u64().unwrap());
+            let response = padded(input, RESPONSE_BLOCK) as u64;
+            assert_eq!(response, case["resp_padded"].as_u64().unwrap());
         }
     }
 
     #[test]
-    fn a_request_matches_the_reference() {
-        let sealed = seal_with(
-            b"What is the capital of France?",
-            &montgomery(MODEL_KEY).unwrap(),
-            &[0x22; 32],
-            &[0x33; NONCE],
-        )
-        .unwrap();
-        assert_eq!(sealed, REQUEST);
+    fn near_requests_open_with_our_framing() {
+        let suite = suite();
+        let client = client();
+        assert_eq!(
+            client.public_key(),
+            suite["canonical_reply_public_key_hex"].as_str().unwrap()
+        );
+        let model = suite["model"].as_str().unwrap();
+        for (name, stream) in [("request", false), ("stream_request", true)] {
+            let request = &suite[name];
+            let aad = request_aad(&client.reply_key(), model, stream);
+            assert_eq!(hex::encode(&aad), request["aad_hex"].as_str().unwrap());
+            let (shared, unix_secs, nonce, inner) =
+                model_open(request["ciphertext_hex"].as_str().unwrap(), &aad);
+            assert_eq!(shared, bytes::<32>(&request["shared_secret_hex"]));
+            assert_eq!(unix_secs, suite["unix_secs"].as_u64().unwrap());
+            assert_eq!(nonce, bytes::<16>(&suite["request_nonce_hex"]));
+            assert_eq!(inner, request["inner_json"]);
+        }
     }
 
     #[test]
-    fn an_answer_from_the_reference_opens() {
+    fn our_requests_open_on_the_model_side() {
+        let suite = suite();
         let client = client();
-        assert_eq!(client.public_key(), CLIENT_KEY);
-        assert_eq!(client.open(ANSWER).unwrap(), "Paris.");
+        let request = &suite["request"]["inner_json"];
+        let unix_secs = suite["unix_secs"].as_u64().unwrap();
+        let nonce = bytes::<16>(&suite["request_nonce_hex"]);
+        let (body, opener) = client
+            .seal_with(request, unix_secs, nonce, &[0x66; 32], &[0x77; NONCE])
+            .unwrap();
+        let keys: std::collections::BTreeSet<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["encrypted_request", "model", "stream"].into());
+        assert_eq!(body["model"], request["model"]);
+        assert_eq!(body["stream"], false);
+        let aad = request_aad(&client.reply_key(), body["model"].as_str().unwrap(), false);
+        let (shared, opened_secs, opened_nonce, inner) =
+            model_open(body["encrypted_request"].as_str().unwrap(), &aad);
+        assert_eq!(shared, opener.shared);
+        assert_eq!((opened_secs, opened_nonce), (unix_secs, nonce));
+        assert_eq!(&inner, request);
     }
 
     #[test]
-    fn a_changed_or_plain_answer_is_refused() {
-        let client = client();
-        let mut tampered = ANSWER.to_string();
+    fn near_answers_open() {
+        let suite = suite();
+        let answer = &suite["json_response"];
+        let opened = opener("request", false)
+            .open_answer(&sealed("encrypted_response", answer))
+            .unwrap();
+        assert_eq!(opened, answer["plaintext"]);
+        let sse = &suite["sse"];
+        let events = sse["events"].as_array().unwrap();
+        let stream = [
+            sealed("encrypted_event", &events[0]),
+            sealed("encrypted_event", &events[1]),
+            sealed("encrypted_end", &sse["end"]),
+        ];
+        let chunks = opener("stream_request", true).open_stream(&stream).unwrap();
+        assert_eq!(
+            chunks,
+            [
+                events[0]["plaintext"].clone(),
+                events[1]["plaintext"].clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn unauthenticated_or_incomplete_answers_are_refused() {
+        let suite = suite();
+        let plain = json!({ "choices": [{ "message": { "content": "Paris" } }] });
+        assert!(opener("request", false).open_answer(&plain).is_err());
+        let mut tampered = suite["json_response"]["ciphertext_hex"]
+            .as_str()
+            .unwrap()
+            .to_string();
         tampered.replace_range(tampered.len() - 2.., "00");
-        assert!(client.open(&tampered).is_err());
-        let mut plain = json!({ "choices": [{ "message": { "content": "Paris." } }] });
-        assert!(client.open_answer(&mut plain).is_err());
-        let mut empty = json!({ "choices": [{ "message": { "content": null } }] });
-        assert!(client.open_answer(&mut empty).is_err());
-        let mut sealed = json!({ "choices": [{ "message": { "content": ANSWER } }] });
-        client.open_answer(&mut sealed).unwrap();
-        assert_eq!(sealed["choices"][0]["message"]["content"], "Paris.");
+        let tampered = json!({ "encrypted_response": tampered });
+        assert!(opener("request", false).open_answer(&tampered).is_err());
+
+        let sse = &suite["sse"];
+        let events = sse["events"].as_array().unwrap();
+        let first = sealed("encrypted_event", &events[0]);
+        let second = sealed("encrypted_event", &events[1]);
+        let end = sealed("encrypted_end", &sse["end"]);
+        let abort = sealed("encrypted_abort", &sse["abort"]);
+        let streamed = opener("stream_request", true);
+        let refusals = [
+            vec![first.clone(), second.clone()],
+            vec![second.clone(), first.clone(), end.clone()],
+            vec![first.clone(), end.clone()],
+            vec![first.clone(), json!({ "choices": [] }), end.clone()],
+            vec![first.clone(), second.clone(), end.clone(), first.clone()],
+        ];
+        for stream in &refusals {
+            assert!(streamed.open_stream(stream).is_err());
+        }
+        let aborted = streamed.open_stream(&[first, abort]).unwrap_err();
+        assert!(aborted.to_string().contains("upstream_error"));
     }
 
     #[test]
-    fn a_bad_model_key_is_refused() {
+    fn every_request_says_version_4() {
+        let client = client();
+        let headers = client.headers();
+        assert!(headers.contains(&("X-Encryption-Version", "4".to_string())));
+        assert!(headers.contains(&("X-Model-Pub-Key", client.model_key.clone())));
+        let request = json!({ "model": "m", "messages": [], "stream": "yes" });
+        assert!(client.seal(&request).is_err());
+    }
+
+    #[test]
+    fn bad_keys_are_refused() {
         assert!(montgomery("00").is_err());
         let identity = format!("01{}", "00".repeat(31));
         assert!(montgomery(&identity).is_err());
+        let zero = MontgomeryPoint(bytes(&vectors()["non_contributory_x25519_pub_hex"]));
+        assert!(shared_secret(&[0x55; 32], &zero).is_err());
     }
 }

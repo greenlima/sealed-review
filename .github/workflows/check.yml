@@ -2,7 +2,7 @@ name: check
 
 on:
   schedule:
-    - cron: "17 5 * * *"
+    - cron: "17 5,11,17,23 * * *"
   workflow_dispatch:
   push:
     branches: [main]
@@ -21,6 +21,7 @@ defaults:
 
 jobs:
   feed:
+    name: "feed: every entry verifies and the mirror confirms it"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -37,12 +38,69 @@ jobs:
       - name: Build the watcher
         run: cargo build --release --locked -p watcher
       - name: Verify every feed entry
-        run: target/release/watcher verify --feed feed --key feed-public-a.pem --key feed-public-b.pem | tee verify.json
-      - name: Compare the feed with its mirror, read from two RPC providers
-        run: target/release/watcher mirror --contract sealed-review-feed.testnet --feed feed --key feed-public-a.pem --key feed-public-b.pem
+        run: |
+          target/release/watcher verify --feed feed --key feed-public-a.pem --key feed-public-b.pem > verify.json \
+            || { echo "::error::an entry does not verify: the feed is broken"; exit 1; }
+      - name: Compare the feed with its mirror, read from three RPC providers
+        run: |
+          target/release/watcher mirror --contract sealed-review-feed.testnet --feed feed --key feed-public-a.pem --key feed-public-b.pem > mirror.json \
+            || { echo "::error::the mirror does not confirm the feed (or an RPC provider did not answer: rerun)"; exit 1; }
+
+  released:
+    name: "released: ${{ matrix.release }}'s watcher still verifies the feed"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [submission-2026-11-14, maintenance-0.1.1, v0.2.0]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.release }}
+          path: released
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            released/target
+          key: watcher-${{ matrix.release }}-${{ runner.os }}
+      - name: Build the released watcher
+        run: cargo build --release --locked -p watcher --manifest-path released/Cargo.toml
+      - name: Verify every feed entry with it
+        run: |
+          released/target/release/watcher verify --feed feed --key feed-public-a.pem --key feed-public-b.pem > verify.json \
+            || { echo "::error::${{ matrix.release }} cannot read the feed: an entry is no longer compatible"; exit 1; }
+
+  review:
+    name: "review: every current verdict is fresh and its machines unchanged"
+    needs: feed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: watcher-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build the watcher
+        run: cargo build --release --locked -p watcher
       - name: No current verdict expires within 24 hours, ended hosts aside
         run: |
+          target/release/watcher verify --feed feed --key feed-public-a.pem --key feed-public-b.pem > verify.json
           jq -e --argjson now "$(date +%s)" '[.current[] | select(.ended | not) | .exp - $now] | all(. > 86400)' verify.json \
-            || { echo "::error::a current verdict expires within 24 hours: a new signed entry is due"; exit 1; }
+            || { echo "::error::a current verdict expires within 24 hours: a new review is due"; exit 1; }
       - name: Each reviewed machine still runs the workload and boot its verdict recorded
-        run: target/release/watcher drift --feed feed --key feed-public-a.pem --key feed-public-b.pem | tee drift.json
+        run: |
+          target/release/watcher drift --feed feed --key feed-public-a.pem --key feed-public-b.pem > drift.json \
+            || { echo "::error::a reviewed machine changed since its verdict (a new review is due), or a host did not answer (see the log)"; exit 1; }

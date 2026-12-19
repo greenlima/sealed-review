@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-labelledby="t d">
   <title id="t">The verification cycle</title>
-  <desc id="d">NEAR AI machines send evidence bound to our nonce to the watcher, which also uses collateral from Intel, NVIDIA and the OS image publisher. The watcher's unsigned verdict is signed by a person on a YubiKey; the signed entry joins the hash-chained feed, whose evidence is released so anyone can rerun the checks. Each entry is appended to a locked NEAR testnet mirror that checks the signature. The gate on the client reads current verdicts from two RPC providers and sends requests only to reviewed machines.</desc>
+  <desc id="d">NEAR AI machines send evidence bound to our nonce to the watcher, which also uses collateral from Intel, NVIDIA and the OS image publisher. The watcher's unsigned verdict is signed by a person on a YubiKey; the signed entry joins the hash-chained feed, whose evidence is released so anyone can rerun the checks. Each entry is appended to a locked NEAR testnet mirror that checks the signature. The gate on the client reads current verdicts from three RPC providers and sends requests only to reviewed machines.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     .card { fill: #ffffff; stroke: #d1d9e0; }
@@ -92,7 +92,7 @@
 
   <path class="edge" d="M532 368 H198" marker-end="url(#a)"/>
   <text class="label" x="365" y="346" text-anchor="middle">current verdicts, read</text>
-  <text class="label" x="365" y="360" text-anchor="middle">from two RPC providers</text>
+  <text class="label" x="365" y="360" text-anchor="middle">from three RPC providers</text>
 
   <path class="edge" d="M108 330 V228" marker-end="url(#a)"/>
   <text class="label" x="120" y="274">requests only to</text>

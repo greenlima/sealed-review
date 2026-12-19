@@ -20,6 +20,10 @@ pub const POLICY: &str = "sealed-review/near-dstack/1";
 /// An entry expires three days after the oldest fetch it reviews: for a gateway entry, its newest
 /// answer, since the earlier answers only confirm the candidates' listings.
 pub const LIFETIME_SECS: u64 = 3 * 24 * 60 * 60;
+/// The review method this build drafts by and knows how to read (METHOD.md).
+pub const METHOD: u32 = 1;
+/// A new method is announced in a signed entry at least this long before it applies.
+const ANNOUNCE_SECS: u64 = 7 * 24 * 60 * 60;
 const ALG: &str = "ES256";
 const DEVELOPER: &str = "sealed-review";
 const BUILD: &str = concat!("sealed-review-watcher/", env!("CARGO_PKG_VERSION"));
@@ -34,7 +38,7 @@ const GATEWAY_NOT_REVIEWED: [&str; 4] = [
     KEY_RELEASE,
     CODE,
     "forwarding: which machine the gateway forwards a request to; the candidates are not an inventory of those machines",
-    "answers: response signatures are not checked; a streamed answer is signed by the gateway only",
+    "answers: a verdict reviews machines, not answers; watcher ask checks each answer's response signature, and a streamed answer may be signed by the gateway only",
 ];
 /// DER SubjectPublicKeyInfo prefix of an uncompressed P-256 public key.
 const SPKI_P256: [u8; 26] = [
@@ -163,12 +167,22 @@ pub struct Retirement {
     pub reason: String,
 }
 
+/// A signed notice that every entry issued from `from` on follows method `version`, as `page`
+/// describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MethodNext {
+    pub version: u32,
+    pub from: u64,
+    pub page: String,
+}
+
 #[derive(Serialize)]
 struct RetireEar {
     eat_profile: &'static str,
     iat: u64,
     ear_verifier_id: VerifierId,
     sr_feed: Link,
+    sr_method: u32,
 }
 
 #[derive(Serialize)]
@@ -180,6 +194,7 @@ struct Ear<'a, S: Serialize> {
     ear_status: Tier,
     submods: BTreeMap<String, Appraisal<'a>>,
     sr_feed: Link,
+    sr_method: u32,
     sr_scope: S,
 }
 
@@ -261,6 +276,9 @@ struct Head {
     #[serde(default)]
     submods: BTreeMap<String, MachineRef>,
     sr_feed: Link,
+    /// Absent in entries of method 1, every entry before the field existed.
+    #[serde(default)]
+    sr_method: Option<u32>,
     sr_scope: Option<HostOnly>,
 }
 
@@ -278,6 +296,7 @@ struct Verdict {
     submods: BTreeMap<String, MachineRef>,
     route: Vec<CheckRef>,
     ended: Option<Ended>,
+    method_next: Option<MethodNext>,
 }
 
 impl Head {
@@ -325,6 +344,7 @@ impl Head {
             submods,
             route: scope.route,
             ended: scope.ended,
+            method_next: scope.method_next,
         };
         Ok((sr_feed, Body::Verdict(verdict)))
     }
@@ -337,6 +357,8 @@ struct HostOnly {
     route: Vec<CheckRef>,
     #[serde(default)]
     ended: Option<Ended>,
+    #[serde(default)]
+    method_next: Option<MethodNext>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -361,6 +383,8 @@ struct SignerOnly {
 struct TlsOnly {
     #[serde(default)]
     tls_spki_sha256: Option<String>,
+    #[serde(default)]
+    attested_tls_spki_sha256: Option<String>,
     checks: Vec<CheckRef>,
 }
 
@@ -409,6 +433,15 @@ struct Stored {
     jws: String,
     link: Link,
     body: Body,
+    method: u32,
+}
+
+/// A checked next entry: the key that signs it, its link, what it holds and the method it follows.
+struct Next<'a> {
+    key: &'a Key,
+    link: Link,
+    body: Body,
+    method: u32,
 }
 
 /// Entries `000001.jwt`, `000002.jwt`, … from a directory, or as the mirror holds them; each verified on open.
@@ -418,6 +451,9 @@ pub struct Feed {
     /// Retired key ids, with the entry that retired each.
     retired: HashMap<String, u64>,
     entries: Vec<Stored>,
+    /// The method of the latest entry, and the announced next one until it applies.
+    method: u32,
+    method_next: Option<MethodNext>,
 }
 
 #[derive(Debug, Serialize)]
@@ -425,6 +461,11 @@ pub struct Summary {
     pub entries: usize,
     pub head: Option<HeadRef>,
     pub keys: Vec<KeyState>,
+    /// The method the latest entry follows.
+    pub method: u32,
+    /// A method announced and not yet applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method_next: Option<MethodNext>,
     /// Per host, the latest verdict and whether a later entry corrected it.
     pub current: Vec<Current>,
 }
@@ -445,6 +486,8 @@ pub struct HeadRef {
 pub struct Current {
     pub host: String,
     pub seq: u64,
+    /// The method the verdict follows; a gate refuses one this build does not know.
+    pub method: u32,
     pub status: Tier,
     pub exp: u64,
     pub expired: bool,
@@ -470,6 +513,10 @@ pub struct Reviewed {
     /// Absent in entries written before workloads were recorded, and for a machine without a launcher.
     pub workload: Option<Workload>,
     pub boot: Boot,
+    /// SHA-256 of the TLS key the verdict recorded: on the client's connection, or attested in the
+    /// report for a candidate behind the gateway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<String>,
 }
 
 /// What a machine booted: its compose and OS image, and its TD measurements. A field is absent
@@ -610,6 +657,8 @@ impl Feed {
             keys,
             retired: HashMap::new(),
             entries: Vec::with_capacity(all.len()),
+            method: 1,
+            method_next: None,
         };
         for jws in all {
             let name = format!("{:06}", feed.entries.len() + 1);
@@ -630,16 +679,65 @@ impl Feed {
             signature.len() == 64 && signature[32..] <= HALF_N[..],
             "signature is not low-S, so the mirror would refuse it"
         );
-        let (key, link, body) = self.check_next(header, payload)?;
-        key.verify(format!("{header}.{payload}").as_bytes(), &signature)?;
-        Ok(Stored { jws, link, body })
+        let next = self.check_next(header, payload)?;
+        next.key
+            .verify(format!("{header}.{payload}").as_bytes(), &signature)?;
+        Ok(Stored {
+            jws,
+            link: next.link,
+            body: next.body,
+            method: next.method,
+        })
+    }
+
+    /// The method that applies to an entry issued at `iat`: the announced one from its time on.
+    fn method_at(&self, iat: u64) -> u32 {
+        match &self.method_next {
+            Some(next) if iat >= next.from => next.version,
+            _ => self.method,
+        }
+    }
+
+    /// An entry names the method that applies at its time, and announces a later one far enough ahead.
+    fn check_method(&self, named: u32, iat: u64, announced: Option<&MethodNext>) -> Result<()> {
+        let applies = self.method_at(iat);
+        ensure!(
+            named == applies,
+            "the entry follows method {named}, but method {applies} applies at its time"
+        );
+        let Some(next) = announced else {
+            return Ok(());
+        };
+        ensure!(
+            next.version > applies,
+            "announces method {}, not later than method {applies}",
+            next.version
+        );
+        ensure!(
+            next.from >= iat.saturating_add(ANNOUNCE_SECS),
+            "announces method {} less than {} days ahead",
+            next.version,
+            ANNOUNCE_SECS / 86_400
+        );
+        ensure!(
+            !next.page.trim().is_empty(),
+            "announces method {} without its page",
+            next.version
+        );
+        Ok(())
     }
 
     /// The signer and contents of a signing input, checked as the feed's next entry.
-    fn check_next(&self, header: &str, payload: &str) -> Result<(&Key, Link, Body)> {
+    fn check_next(&self, header: &str, payload: &str) -> Result<Next<'_>> {
         let (kid, head) = open_claims(header, payload)?;
         let key = self.signer(&kid)?;
+        let (named, iat) = (head.sr_method.unwrap_or(1), head.iat);
         let (link, body) = head.split()?;
+        let announced = match &body {
+            Body::Verdict(v) => v.method_next.as_ref(),
+            Body::Retire(_) => None,
+        };
+        self.check_method(named, iat, announced)?;
         let (seq, prev) = self.link_after();
         ensure!(
             (link.seq, &link.prev) == (seq, &prev),
@@ -664,7 +762,12 @@ impl Feed {
             }
             (Body::Verdict(_), None) => {}
         }
-        Ok((key, link, body))
+        Ok(Next {
+            key,
+            link,
+            body,
+            method: named,
+        })
     }
 
     fn signer(&self, kid: &str) -> Result<&Key> {
@@ -692,8 +795,19 @@ impl Feed {
     }
 
     fn push(&mut self, stored: Stored) {
-        if let Body::Retire(r) = &stored.body {
-            self.retired.insert(r.kid.clone(), stored.link.seq);
+        if stored.method != self.method {
+            self.method = stored.method;
+            self.method_next = None;
+        }
+        match &stored.body {
+            Body::Retire(r) => {
+                self.retired.insert(r.kid.clone(), stored.link.seq);
+            }
+            Body::Verdict(v) => {
+                if let Some(next) = &v.method_next {
+                    self.method_next = Some(next.clone());
+                }
+            }
         }
         self.entries.push(stored);
     }
@@ -801,6 +915,7 @@ impl Feed {
             ear_status: Tier::worst(reviewed.iter().map(|(_, r)| r.tier)),
             submods,
             sr_feed: self.next_link(),
+            sr_method: METHOD,
             sr_scope: Scope {
                 host: &sweep.host,
                 sweeps,
@@ -854,6 +969,7 @@ impl Feed {
             ear_status: review.tier,
             submods,
             sr_feed: self.next_link(),
+            sr_method: METHOD,
             sr_scope: GatewayScope {
                 host: format!("{}/{}", review.host, review.model),
                 connect: &review.host,
@@ -882,6 +998,10 @@ impl Feed {
         }
         claims["ear_status"] = status;
         claims["iat"] = now.into();
+        claims["sr_method"] = METHOD.into();
+        if let Some(scope) = claims["sr_scope"].as_object_mut() {
+            scope.remove("method_next");
+        }
         claims["sr_feed"] = serde_json::to_value(Link {
             corrects: Some(Correction {
                 seq,
@@ -909,6 +1029,7 @@ impl Feed {
                 }),
                 ..self.next_link()
             },
+            sr_method: METHOD,
         };
         Ok(serde_json::to_value(ear)?)
     }
@@ -943,9 +1064,20 @@ impl Feed {
             ear_status: Tier::None,
             submods: BTreeMap::new(),
             sr_feed: self.next_link(),
+            sr_method: METHOD,
             sr_scope: EndScope { host, ended },
         };
         Ok(serde_json::to_value(ear)?)
+    }
+
+    /// Adds to a draft's claims the notice that every entry from `next.from` on follows
+    /// `next.version`; `write_draft` checks it against the method in force.
+    pub fn announce(claims: &mut Value, next: &MethodNext) -> Result<()> {
+        let scope = claims["sr_scope"]
+            .as_object_mut()
+            .context("only a verdict entry announces a method")?;
+        scope.insert("method_next".into(), serde_json::to_value(next)?);
+        Ok(())
     }
 
     /// Writes the unsigned signing input `BASE64URL(header).BASE64URL(claims)` for the user to sign,
@@ -959,12 +1091,12 @@ impl Feed {
             kid: kid.clone(),
         };
         let (header, payload) = (b64_json(&header)?, b64_json(claims)?);
-        let (_, link, _) = self
+        let next = self
             .check_next(&header, &payload)
             .context("the draft is not a valid next entry")?;
         let dir = self.dir()?;
         std::fs::create_dir_all(dir)?;
-        let path = entry_path(dir, link.seq, "draft");
+        let path = entry_path(dir, next.link.seq, "draft");
         std::fs::write(&path, format!("{header}.{payload}"))
             .with_context(|| format!("writing {}", path.display()))?;
         Ok(Drafted { path, kid })
@@ -976,7 +1108,7 @@ impl Feed {
             .with_context(|| format!("reading {}", draft.display()))?;
         let (header, payload, rest) = parts(input.trim())?;
         ensure!(rest.is_none(), "the draft is already signed");
-        let (key, link, _) = self
+        let Next { key, link, .. } = self
             .check_next(header, payload)
             .with_context(|| format!("draft {}", draft.display()))?;
         let raw =
@@ -1010,7 +1142,10 @@ impl Feed {
     pub fn summary(&self, now: u64) -> Summary {
         let mut current: BTreeMap<&str, Current> = BTreeMap::new();
         let mut host_of: HashMap<u64, &str> = HashMap::with_capacity(self.entries.len());
-        for Stored { link, body, .. } in &self.entries {
+        for Stored {
+            link, body, method, ..
+        } in &self.entries
+        {
             let Body::Verdict(v) = body else {
                 continue;
             };
@@ -1022,6 +1157,7 @@ impl Feed {
                     Current {
                         host: host.to_owned(),
                         seq: link.seq,
+                        method: *method,
                         status: v.status,
                         exp: v.exp,
                         expired: v.exp <= now,
@@ -1045,6 +1181,9 @@ impl Feed {
                                 instance_id: m.ear_attester_claims.instance_id.clone(),
                                 workload: m.ear_attester_claims.workload.clone(),
                                 boot: m.ear_attester_claims.boot.clone(),
+                                tls_key: m.ear_verifier_claims.tls_spki_sha256.clone().or_else(
+                                    || m.ear_verifier_claims.attested_tls_spki_sha256.clone(),
+                                ),
                             })
                             .collect(),
                         ended: v.ended.clone(),
@@ -1075,6 +1214,8 @@ impl Feed {
                     retired_by: self.retired.get(&k.kid).copied(),
                 })
                 .collect(),
+            method: self.method,
+            method_next: self.method_next.clone(),
             current: current.into_values().collect(),
         }
     }
@@ -1601,6 +1742,109 @@ mod tests {
             (current.seq, current.status, current.corrected_by),
             (1, Tier::Contraindicated, Some(2))
         );
+    }
+
+    /// A verdict restated as issued at `iat` and following `method`, as a later build would draft it.
+    fn issued(claims: &Value, iat: u64, method: u32) -> Value {
+        let mut claims = claims.clone();
+        claims["iat"] = iat.into();
+        claims["exp"] = (iat + LIFETIME_SECS).into();
+        claims["sr_method"] = method.into();
+        claims
+    }
+
+    fn method_2(from: u64) -> MethodNext {
+        MethodNext {
+            version: 2,
+            from,
+            page: "https://example.org/METHOD.md".into(),
+        }
+    }
+
+    fn refusal(f: &Fixture, claims: &Value) -> String {
+        format!("{:#}", f.feed().unwrap().write_draft(claims).err().unwrap())
+    }
+
+    #[test]
+    fn every_entry_names_its_method_and_older_ones_read_as_method_1() {
+        let f = Fixture::new("method");
+        let claims = f.verdict();
+        assert_eq!(claims["sr_method"], METHOD);
+        f.append(&claims);
+        let mut older = f.verdict();
+        older.as_object_mut().unwrap().remove("sr_method");
+        f.append(&older);
+        let summary = f.feed().unwrap().summary(f.now);
+        assert_eq!((summary.method, summary.method_next), (1, None));
+        assert_eq!(summary.current[0].method, 1);
+    }
+
+    #[test]
+    fn a_method_is_announced_at_least_seven_days_ahead() {
+        let f = Fixture::new("announce");
+        let mut early = f.verdict();
+        Feed::announce(&mut early, &method_2(f.now + ANNOUNCE_SECS - 1)).unwrap();
+        assert!(refusal(&f, &early).contains("less than 7 days ahead"));
+        let mut same = f.verdict();
+        Feed::announce(
+            &mut same,
+            &MethodNext {
+                version: 1,
+                ..method_2(f.now + ANNOUNCE_SECS)
+            },
+        )
+        .unwrap();
+        assert!(refusal(&f, &same).contains("not later than method 1"));
+        let mut claims = f.verdict();
+        Feed::announce(&mut claims, &method_2(f.now + ANNOUNCE_SECS)).unwrap();
+        f.append(&claims);
+        let summary = f.feed().unwrap().summary(f.now);
+        assert_eq!(summary.method_next, Some(method_2(f.now + ANNOUNCE_SECS)));
+    }
+
+    #[test]
+    fn from_the_announced_time_every_entry_follows_the_new_method() {
+        let f = Fixture::new("switch");
+        let from = f.now + ANNOUNCE_SECS;
+        let mut claims = f.verdict();
+        Feed::announce(&mut claims, &method_2(from)).unwrap();
+        f.append(&claims);
+        assert!(
+            refusal(&f, &issued(&f.verdict(), from - 1, 2))
+                .contains("follows method 2, but method 1 applies")
+        );
+        assert!(
+            refusal(&f, &issued(&f.verdict(), from, 1))
+                .contains("follows method 1, but method 2 applies")
+        );
+        f.append(&issued(&f.verdict(), from, 2));
+        let summary = f.feed().unwrap().summary(from);
+        assert_eq!((summary.method, summary.method_next), (2, None));
+        assert_eq!(summary.current[0].method, 2);
+        assert!(
+            refusal(&f, &f.verdict()).contains("follows method 1, but method 2 applies"),
+            "a build of method 1 drafts nothing once method 2 applies"
+        );
+    }
+
+    #[test]
+    fn a_correction_does_not_repeat_an_announcement() {
+        let f = Fixture::new("announced-correction");
+        let mut claims = f.verdict();
+        Feed::announce(&mut claims, &method_2(f.now + ANNOUNCE_SECS)).unwrap();
+        f.append(&claims);
+        let correction = f
+            .feed()
+            .unwrap()
+            .correction(
+                1,
+                Tier::Contraindicated,
+                "wrong image",
+                f.now + ANNOUNCE_SECS - 1,
+            )
+            .unwrap();
+        assert!(correction["sr_scope"].get("method_next").is_none());
+        f.append(&correction);
     }
 
     fn ended(successor: Option<&str>) -> Ended {

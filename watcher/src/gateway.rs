@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::bundle::{self, Collateral, Gpu, MAX_AGE_SECS};
+use crate::compose;
+use crate::drift::Change;
 use crate::fetch;
 use crate::image::Images;
 use crate::report::Report;
@@ -153,6 +155,15 @@ impl Bundle {
             .collect()
     }
 
+    /// The compose the gateway machine measured.
+    pub fn compose(&self) -> Result<String> {
+        let answer = Answer::parse(&self.report)?;
+        Ok(Report::parse(answer.gateway_attestation.get())?
+            .info
+            .tcb_info
+            .app_compose)
+    }
+
     /// The gateway machine and each candidate as a machine bundle, with this answer's nonce and time.
     fn machines(self) -> Result<(bundle::Bundle, Vec<bundle::Bundle>)> {
         let answer = Answer::parse(&self.report)?;
@@ -218,6 +229,18 @@ pub fn answers(path: &Path) -> Result<Vec<Bundle>> {
     );
     answers.sort_by_key(|a| a.fetched_at);
     Ok(answers)
+}
+
+/// What changed in the gateway's compose from the newest answer at `previous` (the previous gateway
+/// entry's evidence) to the newest at `now`.
+pub fn since(previous: &Path, now: &Path) -> Result<Vec<Change>> {
+    let newest = |path: &Path| -> Result<String> {
+        let answer = answers(path)?
+            .pop()
+            .with_context(|| format!("{} holds no gateway answer", path.display()))?;
+        answer.compose()
+    };
+    compose::changes(&newest(previous)?, &newest(now)?)
 }
 
 /// What `save` left in the directory.

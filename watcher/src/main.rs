@@ -94,6 +94,8 @@ enum Command {
         feed: FeedArgs,
         #[command(flatten)]
         images: ImageArgs,
+        #[command(flatten)]
+        announce: AnnounceArgs,
     },
     /// Write an unsigned entry that corrects an earlier one
     Correct {
@@ -132,18 +134,26 @@ enum Command {
         #[command(flatten)]
         feed: FeedArgs,
     },
-    /// Verify every feed entry and print the current verdict per host as JSON
+    /// Verify every feed entry and summarise the current verdict per host; JSON on stdout when piped or with `--json`
     Verify {
         #[command(flatten)]
         feed: FeedArgs,
+        /// Print the JSON on stdout even when it is a terminal
+        #[arg(long)]
+        json: bool,
     },
-    /// Compare the feed with its NEAR testnet mirror, read from two RPC providers
+    /// Compare the feed with its NEAR testnet mirror, read from several RPC providers; JSON on stdout when piped or with `--json`
     Mirror {
         /// The mirror contract's account, e.g. `<name>.testnet`
         #[arg(long)]
         contract: String,
         #[command(flatten)]
         feed: FeedArgs,
+        #[arg(long = "rpc", help = RPC_HELP)]
+        rpcs: Vec<String>,
+        /// Print the JSON, with the feed key ids and code hashes, on stdout even when it is a terminal
+        #[arg(long)]
+        json: bool,
     },
     /// Fetch each unexpired verdict's host again, ended hosts aside, without a key, and report every reviewed machine whose workload or boot measurements changed
     Drift {
@@ -173,6 +183,12 @@ enum Command {
         model: Option<String>,
         #[arg(long)]
         prompt: String,
+        /// Ask for a streamed answer; it is accepted only once its authenticated end arrives
+        #[arg(long)]
+        stream: bool,
+        /// Write the exact request and answer bytes, still encrypted, and NEAR's signature for them to this file
+        #[arg(long)]
+        save: Option<PathBuf>,
     },
     /// NEAR's gateway (cloud-api.near.ai): fetch its answer for a model, its images, or check it offline
     Gateway {
@@ -201,6 +217,9 @@ enum GatewayCommand {
     /// Check the newest answer of a directory `gateway fetch` fills (or one saved answer) offline and print the review as JSON
     Check {
         answers: PathBuf,
+        /// The previous gateway entry's evidence (its `gateway.json`, or a directory of answers): name what changed in the gateway's compose since, under `since_previous`
+        #[arg(long)]
+        previous: Option<PathBuf>,
         #[command(flatten)]
         images: ImageArgs,
     },
@@ -211,6 +230,8 @@ enum GatewayCommand {
         feed: FeedArgs,
         #[command(flatten)]
         images: ImageArgs,
+        #[command(flatten)]
+        announce: AnnounceArgs,
     },
 }
 
@@ -228,15 +249,22 @@ struct GateArgs {
     /// Also let `warning` verdicts through
     #[arg(long, value_parser = ["warning"])]
     accept: Option<String>,
+    #[arg(long = "rpc", help = RPC_HELP)]
+    rpcs: Vec<String>,
 }
+
+const RPC_HELP: &str = "A NEAR testnet RPC provider to read the mirror from, `host` or `host/path` over HTTPS, \
+     one `--rpc` each, replacing the built-in test.rpc.fastnear.com, testnet-rpc.intea.rs and \
+     api.zan.top/near-testnet; at least two must answer, and every answer must agree";
 
 impl GateArgs {
     async fn admit(&self) -> Result<gate::Admission> {
         let keys = feed::Keys::read(&self.keys)?;
+        let rpcs = mirror::providers(&self.rpcs)?;
         let policy = gate::Policy {
             accept_warning: self.accept.is_some(),
         };
-        gate::gate(&self.host, &self.contract, keys, policy, now()?).await
+        gate::gate(&self.host, &self.contract, keys, policy, now()?, &rpcs).await
     }
 }
 
@@ -278,6 +306,37 @@ struct FeedArgs {
 impl FeedArgs {
     fn open(&self) -> Result<feed::Feed> {
         feed::Feed::open(&self.feed, feed::Keys::read(&self.keys)?)
+    }
+}
+
+#[derive(clap::Args)]
+struct AnnounceArgs {
+    /// Announce in this entry that every entry from `--method-from` on follows this method version
+    #[arg(long, requires_all = ["method_from", "method_page"])]
+    announce_method: Option<u32>,
+    /// When the announced method applies, in Unix seconds: at least 7 days after this entry
+    #[arg(long, requires = "announce_method")]
+    method_from: Option<u64>,
+    /// Where the announced method is described, such as METHOD.md at its release tag
+    #[arg(long, requires = "announce_method")]
+    method_page: Option<String>,
+}
+
+impl AnnounceArgs {
+    fn apply(&self, claims: &mut serde_json::Value) -> Result<()> {
+        let (Some(version), Some(from), Some(page)) =
+            (self.announce_method, self.method_from, &self.method_page)
+        else {
+            return Ok(());
+        };
+        let next = feed::MethodNext {
+            version,
+            from,
+            page: page.clone(),
+        };
+        feed::Feed::announce(claims, &next)?;
+        eprintln!("announces method {version} from {from}: {page}");
+        Ok(())
     }
 }
 
@@ -450,6 +509,7 @@ async fn main() -> Result<()> {
             max_age,
             feed,
             images,
+            announce,
         } => {
             let feed = feed.open()?;
             let images = images.images()?;
@@ -475,7 +535,8 @@ async fn main() -> Result<()> {
                     Ok((b, review))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let claims = feed.verdict(&sweep, &reviewed, now)?;
+            let mut claims = feed.verdict(&sweep, &reviewed, now)?;
+            announce.apply(&mut claims)?;
             eprintln!("status {}", claims["ear_status"]);
             drafted(&feed.write_draft(&claims)?);
         }
@@ -513,23 +574,33 @@ async fn main() -> Result<()> {
             let entry = feed.open()?.seal(&draft, &signature)?;
             eprintln!("entry {}", entry.display());
         }
-        Command::Verify { feed } => {
-            let feed = feed.open()?;
-            println!("{}", serde_json::to_string_pretty(&feed.summary(now()?))?);
+        Command::Verify { feed, json } => {
+            let at = now()?;
+            let summary = feed.open()?.summary(at);
+            if json || !std::io::stdout().is_terminal() {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            }
+            eprint!("{}", style::Style::stderr().verified(&summary, at));
         }
-        Command::Mirror { contract, feed } => {
+        Command::Mirror {
+            contract,
+            feed,
+            rpcs,
+            json,
+        } => {
             let feed = feed.open()?;
-            let report = mirror::check(&contract, feed.kids(), &feed.hashes()).await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            let rpcs = mirror::providers(&rpcs)?;
+            let report = mirror::check(&contract, feed.kids(), &feed.hashes(), &rpcs).await?;
+            if json || !std::io::stdout().is_terminal() {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            eprint!("{}", style::Style::stderr().mirror(&report));
             if let Some(mirror::Standing::Behind { missing }) = &report.standing {
                 for seq in missing {
                     appendable(&contract, &feed.entry_file(*seq)?);
                 }
             }
-            anyhow::ensure!(
-                report.ok,
-                "the mirror does not confirm this feed (see agree, locked, same_keys, standing)"
-            );
+            anyhow::ensure!(report.ok, "the mirror does not confirm this feed");
         }
         Command::Drift {
             feed,
@@ -558,16 +629,26 @@ async fn main() -> Result<()> {
                 "{changed} reviewed machine(s) changed since their verdict: a new review is due"
             );
         }
-        Command::Gate { gate } => {
-            let admission = gate.admit().await?;
-            println!("{}", serde_json::to_string_pretty(&admission)?);
-        }
+        Command::Gate { gate } => match gate.admit().await {
+            Ok(admission) => println!("{}", serde_json::to_string_pretty(&admission)?),
+            Err(refusal) => {
+                eprint!("{}", style::Style::stderr().refused(&refusal));
+                std::process::exit(1);
+            }
+        },
         Command::Ask {
             gate,
             model,
             prompt,
+            stream,
+            save,
         } => {
             let (connect, routed) = gate::connect(&gate.host);
+            if save.is_some() && routed.is_none() {
+                anyhow::bail!(
+                    "--save needs a gateway route, whose answers are signed and encrypted"
+                );
+            }
             let model = match (routed, model) {
                 (Some(routed), Some(model)) if routed != model => {
                     anyhow::bail!("the verdict for {} covers {routed}, not {model}", gate.host)
@@ -586,7 +667,7 @@ async fn main() -> Result<()> {
             let admission = match admitted {
                 Ok(admission) => admission,
                 Err(refusal) => {
-                    eprintln!("{}", style.failed(&refusal));
+                    eprint!("{}", style.refused(&refusal));
                     std::process::exit(1);
                 }
             };
@@ -601,15 +682,18 @@ async fn main() -> Result<()> {
                     e2ee::Client::new(key)
                 })
                 .transpose()?;
-            let content = match &sealed {
-                Some(client) => client.seal(&prompt)?,
-                None => prompt,
-            };
             let request = serde_json::json!({
                 "model": model,
-                "messages": [{ "role": "user", "content": content }],
-                "stream": false,
+                "messages": [{ "role": "user", "content": prompt }],
+                "stream": stream,
             });
+            let (request, opener) = match &sealed {
+                Some(client) => {
+                    let (body, opener) = client.seal(&request)?;
+                    (body, Some(opener))
+                }
+                None => (request, None),
+            };
             let waiting = style.spin(&format!("waiting for {model} to answer"));
             let answered = gate::ask(
                 &format!("https://{connect}"),
@@ -631,14 +715,80 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             };
-            if let Some(client) = &sealed {
-                client.open_answer(&mut answer.response)?;
+            if let Some(opener) = &opener {
+                answer.response = match answer.response.as_array() {
+                    Some(events) => serde_json::Value::Array(opener.open_stream(events)?),
+                    None => opener.open_answer(&answer.response)?,
+                };
             }
+            let signed = match &sealed {
+                Some(client) => {
+                    let checking = style.spin("fetching the answer's signature");
+                    let fetched = match gate::answer_id(&answer.response) {
+                        Some(id) => {
+                            gate::signature(
+                                &format!("https://{connect}"),
+                                gate::system_roots()?,
+                                &admission.pass.tls_keys,
+                                &api_key,
+                                id,
+                                &model,
+                            )
+                            .await
+                        }
+                        None => Err(anyhow::anyhow!("the answer carries no id")),
+                    };
+                    drop(checking);
+                    let recorded = fetched.map(|signature| gate::Recorded {
+                        model: model.clone(),
+                        model_key: client.model_key().to_owned(),
+                        stream,
+                        sent: answer.sent.clone(),
+                        received: answer.received.clone(),
+                        signature,
+                    });
+                    if let (Some(path), Ok(recorded)) = (&save, &recorded) {
+                        std::fs::write(path, serde_json::to_string_pretty(recorded)? + "\n")
+                            .with_context(|| format!("saving {}", path.display()))?;
+                    }
+                    Some(recorded.map(|recorded| recorded.signer()))
+                }
+                None => None,
+            };
+            let signed = match (signed, stream) {
+                (None, _) => None,
+                (Some(Ok(Err(error))), _) => {
+                    eprintln!(
+                        "{}",
+                        style.failed(&error.context("refused: the answer's signature"))
+                    );
+                    std::process::exit(1);
+                }
+                (Some(Err(error)), false) => {
+                    eprintln!(
+                        "{}",
+                        style.failed(&error.context("refused: the answer is not signed"))
+                    );
+                    std::process::exit(1);
+                }
+                (Some(Ok(Ok(gate::Signer::Gateway(key)))), false) => {
+                    let error = anyhow::anyhow!(
+                        "refused: the answer is signed by the gateway (key {}), not by the reviewed model key",
+                        &key[..16]
+                    );
+                    eprintln!("{}", style.failed(&error));
+                    std::process::exit(1);
+                }
+                (Some(Ok(Ok(signer))), _) => Some(Ok(signer)),
+                (Some(Err(error)), true) => Some(Err(error)),
+            };
             let model_key = sealed.as_ref().map(|c| &c.model_key()[..16]);
             eprint!("{}", style.served(&answer.tls_key, model_key));
+            if let Some(signed) = &signed {
+                eprintln!("{}", style.signed(signed));
+            }
             eprintln!("{}", style.opening(&model));
-            let content = &answer.response["choices"][0]["message"]["content"];
-            match content.as_str() {
+            match gate::reply_text(&answer.response) {
                 Some(text) => println!("{text}"),
                 None => println!("{}", serde_json::to_string_pretty(&answer.response)?),
             }
@@ -675,18 +825,30 @@ async fn gateway_command(command: GatewayCommand) -> Result<()> {
                 eprintln!("{name}: {}", dir.display());
             }
         }
-        GatewayCommand::Check { answers, images } => {
+        GatewayCommand::Check {
+            answers,
+            previous,
+            images,
+        } => {
             let review = gateway_reviewed(&answers, &images)?;
-            println!("{}", serde_json::to_string_pretty(&review)?);
+            let mut printed = serde_json::to_value(&review)?;
+            if let Some(previous) = previous {
+                let since = gateway::since(&previous, &answers)?;
+                eprint!("{}", style::Style::stderr().since(&since));
+                printed["since_previous"] = serde_json::to_value(&since)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&printed)?);
         }
         GatewayCommand::Draft {
             answers,
             feed,
             images,
+            announce,
         } => {
             let feed = feed.open()?;
             let review = gateway_reviewed(&answers, &images)?;
-            let claims = feed.gateway_verdict(&review, now()?)?;
+            let mut claims = feed.gateway_verdict(&review, now()?)?;
+            announce.apply(&mut claims)?;
             eprintln!(
                 "{}: status {}",
                 claims["sr_scope"]["host"], claims["ear_status"]

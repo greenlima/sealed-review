@@ -5,6 +5,115 @@ Each release of the watcher. Every feed entry names the build that drafted it in
 NEAR hackathon is `0.1.0`, the tag
 [`submission-2026-11-14`](https://github.com/greenlima/sealed-review/tree/submission-2026-11-14).
 
+## 0.3.0 (19 December 2026)
+
+Requests through NEAR's gateway use its encryption version 4 and are shown only when the reviewed model
+signed the answer. `drift` reports more of what changes on a reviewed machine, and the commands and the
+public check are easier to read. Each entry names the method it follows, and a new method is announced a week ahead. Entries stay
+readable by every earlier release.
+
+### Encryption version 4
+
+- Through the gateway, `watcher ask` speaks NEAR's end-to-end encryption version 4 in place of version 2:
+  the whole request in one padded envelope bound to the endpoint, the model, the client's key, a fresh nonce
+  and the time; the answer encrypted with a key derived from the same exchange. Every request says version
+  4 and nothing falls back to an older version.
+- An answer is read only from its encrypted part; a streamed answer only after its authenticated end, which
+  counts every event; a stream whose salt changes, that is cut short, reordered or aborted, or that carries
+  a plaintext event is refused.
+- `watcher ask --stream` asks for a streamed answer.
+- Tested against NEAR's shared version 4 vectors (MIT, in `watcher/tests/fixtures/`), both ways: NEAR's
+  requests open with our framing, ours open on the model's side, and NEAR's answers and streams open.
+
+### Response signatures
+
+- Through the gateway, `watcher ask` fetches NEAR's Ed25519 signature for each answer from the same
+  reviewed gateway machine and checks it over the exact request and response bytes and the model named.
+- An answer is shown only if the model key it was encrypted to signed it (`provider_tee`), and `ask` names
+  that key; any other signer, a missing signature or one that does not verify refuses it.
+- A stream is shown with the signature it carries: the model's, checked the same way, or "signed by the
+  gateway only", which does not show which model wrote it. A stream whose signature does not verify is
+  refused; one without a signature is shown as not signed.
+- `watcher ask --save <file>` writes the exact request and answer bytes, still encrypted, and NEAR's
+  signature for them, so the check can be rerun offline.
+- Tested on two answers recorded from NEAR on 11 December 2026 (`watcher/tests/fixtures/signed-*.json`), one
+  plain and one streamed, both signed by the model key entry 44 reviews; changing a single byte refuses them.
+
+### Readable commands
+
+- `watcher verify` prints a summary on a terminal: the entries verified, the head and the feed keys, then one
+  line per host with its current verdict, the machines it reviewed, its open checks and when it expires.
+- `watcher mirror` prints one screen: each provider's head and access keys, then whether they agree, the
+  contract is locked, it holds the feed's keys and it is in sync.
+- Both print their JSON as before when their output is piped, or with `--json` on a terminal; the key ids
+  and code hashes are in the JSON.
+- A refusal from `watcher gate` or `watcher ask` gives each reason once (a refused `warning` no longer adds
+  that its model keys are not accepted) and lists the checks the verdict did not pass, with their reasons,
+  as an accepted one does.
+
+### A new TLS key
+
+- `watcher drift` reports a reviewed machine whose report attests a TLS key other than the one its verdict
+  recorded as a change ("new TLS key"), since a gate holding that verdict refuses the machine; it was
+  printed `unchanged` before. A verdict or report without the key is not compared.
+
+### Method versions
+
+- Every entry names the version of METHOD.md it follows in `sr_method`, 1 for now; an entry without it, as
+  every entry drafted by an earlier release, follows version 1.
+- `watcher draft` and `gateway draft` take `--announce-method <version> --method-from <unix seconds>
+  --method-page <url>` to announce a new version in the entry (`sr_scope.method_next`), at least 7 days
+  ahead. `watcher verify` shows a pending announcement.
+- From the announced time every entry must follow the new version, and `verify` refuses one that names
+  another; a correction does not repeat an announcement.
+- `watcher gate` refuses a verdict of a version its build does not know, saying to use a release that
+  does, and `verify` marks such a verdict.
+- Earlier releases verify entries carrying both fields and ignore them.
+
+### The gateway's compose since the previous entry
+
+- `watcher gateway check --previous <evidence>` compares the gateway's measured compose with the one in
+  the previous gateway entry's evidence (its `gateway` directory or `gateway.json`) and names each change:
+  the compose hash, each service's image, each service setting, config or volume, services added or
+  removed, and the other `app_compose` fields. The review's JSON gains `since_previous`; the changes are
+  also printed before it, one per line.
+
+### The mirror's RPC providers
+
+- NEAR's `archival-rpc.testnet.near.org` now refuses every request as deprecated. The mirror is read from
+  `test.rpc.fastnear.com`, `testnet-rpc.intea.rs` and `api.zan.top/near-testnet`: at least two must
+  answer, and every answer must agree, so one provider leaving no longer stops the gate, and one alone
+  still cannot show another mirror.
+- `--rpc <host>` on `watcher mirror`, `gate` and `ask` replaces them, one `--rpc` each, at least two
+  distinct, under the same rule.
+- A provider that answers 429 is asked again twice, a second apart.
+- `0.2.0` and earlier still read NEAR's endpoint, so their `mirror`, `gate` and `ask` refuse while it does;
+  their `verify` and `drift` are unaffected.
+
+### The public check
+
+- The check runs four times a day instead of once, as two jobs: `feed` (every entry verifies, the mirror
+  confirms the feed) and `review` (no current verdict expires within 24 hours, no reviewed machine changed),
+  which runs only after `feed` passes. A red `review` with a green `feed` means a new review is due, not a
+  broken feed.
+- A third job, `released`, builds the watcher of `submission-2026-11-14`, `maintenance-0.1.1` and `v0.2.0` and
+  verifies the whole feed with each, so new entries stay readable by every released build.
+
+### The documents
+
+- README, METHOD.md, ROADMAP.md and AGENTS.md: Countersign reviews providers that serve models or run
+  other workloads in TEEs, is not affiliated with or endorsed by any of them, and starts with NEAR AI.
+
+- METHOD.md, "What a verdict does not say": the recorded workload comes from the provider's launcher log,
+  which a verdict binds as served but cannot show complete.
+- METHOD.md, "Independence": a finding told to a provider privately may stay unpublished past the 7 days
+  while the provider is in contact; verdicts are signed meanwhile.
+
+### Reporting a vulnerability
+
+- SECURITY.md: report a flaw in Countersign through GitHub's private vulnerability reporting; what is in
+  scope, a suspected feed-key compromise, the latest release supported, coordinated disclosure, no bounty.
+
 ## 0.2.0 (11 December 2026)
 
 NEAR's direct endpoints end on 18 December 2026. This release reviews the route through NEAR's gateway on its

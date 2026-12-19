@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use reqwest::StatusCode;
 use reqwest::header::CONTENT_TYPE;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -10,10 +11,19 @@ use serde_json::{Value, json};
 
 use crate::fetch::{USER_AGENT, capped};
 
-/// Read and compared, so one provider cannot show a different mirror.
-pub const RPCS: [&str; 2] = ["test.rpc.fastnear.com", "archival-rpc.testnet.near.org"];
+/// Read and compared, so one provider cannot show a different mirror; `--rpc` replaces them.
+pub const RPCS: [&str; 3] = [
+    "test.rpc.fastnear.com",
+    "testnet-rpc.intea.rs",
+    "api.zan.top/near-testnet",
+];
+/// The fewest providers that must answer, every answer alike, for the mirror to be read.
+pub const QUORUM: usize = 2;
 /// The contract returns at most this many entries per call.
 const PAGE: u64 = 20;
+/// A provider that answers 429 is asked again this many times, after this long, before it counts as silent.
+const RETRIES: u32 = 2;
+const RETRY_AFTER: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
@@ -39,7 +49,7 @@ struct FeedKey {
 
 #[derive(Debug, Serialize)]
 pub struct Provider {
-    pub rpc: &'static str,
+    pub rpc: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<State>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,7 +58,20 @@ pub struct Provider {
     entries: Vec<String>,
 }
 
-/// Both providers' answers at one block height, and the contract's state and entries if they agree.
+#[cfg(test)]
+impl Provider {
+    pub fn answered(rpc: &str, state: Option<State>, error: Option<&str>) -> Self {
+        Self {
+            rpc: rpc.to_owned(),
+            state,
+            error: error.map(str::to_owned),
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// The providers' answers at one block height, and the contract's state and entries if at least
+/// [`QUORUM`] answered and every answer agrees.
 pub struct Observation {
     pub height: u64,
     pub providers: Vec<Provider>,
@@ -126,16 +149,70 @@ pub fn valid_account(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
+/// `host` or `host/path`, reached over HTTPS: no scheme, port, query or `..`.
+fn valid_rpc(rpc: &str) -> bool {
+    let (host, path) = rpc.split_once('/').unwrap_or((rpc, ""));
+    host.contains('.')
+        && !host.starts_with(['.', '-'])
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+}
+
+/// The providers to read: the built-in ones, or those given, each valid and at least [`QUORUM`] distinct.
+pub fn providers(given: &[String]) -> Result<Vec<String>> {
+    if given.is_empty() {
+        return Ok(RPCS.map(str::to_owned).to_vec());
+    }
+    if let Some(bad) = given.iter().find(|rpc| !valid_rpc(rpc)) {
+        bail!("--rpc {bad}: give a host or host/path, without https://");
+    }
+    let distinct: std::collections::BTreeSet<&String> = given.iter().collect();
+    ensure!(
+        distinct.len() >= QUORUM,
+        "--rpc names {} distinct provider(s); at least {QUORUM} are compared",
+        distinct.len()
+    );
+    Ok(given.to_vec())
+}
+
+/// The contract's state and entries if at least [`QUORUM`] providers answered and every answer is the same.
+fn agreeing(providers: &[Provider]) -> Option<(State, Vec<String>)> {
+    let mut answers = providers.iter().filter(|p| p.state.is_some());
+    let first = answers.next()?;
+    let mut count = 1;
+    for p in answers {
+        if p.state != first.state || p.entries != first.entries {
+            return None;
+        }
+        count += 1;
+    }
+    let state = first.state.clone()?;
+    (count >= QUORUM).then(|| (state, first.entries.clone()))
+}
+
 async fn call(client: &reqwest::Client, rpc: &str, method: &str, params: Value) -> Result<Value> {
     let body =
         json!({ "jsonrpc": "2.0", "id": "sealed-review", "method": method, "params": params });
-    let response = client
-        .post(format!("https://{rpc}/"))
-        .header(CONTENT_TYPE, "application/json")
-        .body(serde_json::to_vec(&body)?)
-        .send()
-        .await?
-        .error_for_status()?;
+    let body = serde_json::to_vec(&body)?;
+    let mut retries = 0;
+    let response = loop {
+        let response = client
+            .post(format!("https://{rpc}/"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.clone())
+            .send()
+            .await?;
+        if response.status() != StatusCode::TOO_MANY_REQUESTS || retries == RETRIES {
+            break response.error_for_status()?;
+        }
+        retries += 1;
+        tokio::time::sleep(RETRY_AFTER).await;
+    };
     let mut answer: Value = serde_json::from_str(&capped(response).await?)?;
     if let Some(error) = answer.get("error") {
         bail!("{error}");
@@ -183,11 +260,14 @@ impl At<'_> {
         serde_json::from_slice(&bytes).with_context(|| format!("{method}: unexpected answer"))
     }
 
+    /// At most three requests at once: a public provider may refuse a larger burst from one client.
     async fn read(&self) -> Result<(State, Vec<String>)> {
-        let (account, keys, feed_keys, head, mut entries) = tokio::try_join!(
+        let (account, keys, feed_keys) = tokio::try_join!(
             self.query("view_account"),
             self.query("view_access_key_list"),
             self.view::<Vec<FeedKey>>("feed_keys", json!({})),
+        )?;
+        let (head, mut entries) = tokio::try_join!(
             self.view::<Option<Head>>("head", json!({})),
             self.view::<Vec<String>>("entries", json!({ "from": 1, "limit": PAGE })),
         )?;
@@ -219,12 +299,16 @@ impl At<'_> {
     }
 }
 
-async fn provider(
-    client: &reqwest::Client,
-    rpc: &'static str,
-    contract: &str,
-    height: u64,
-) -> Provider {
+fn silent(rpc: &str, error: &anyhow::Error) -> Provider {
+    Provider {
+        rpc: rpc.to_owned(),
+        state: None,
+        error: Some(format!("{error:#}")),
+        entries: Vec::new(),
+    }
+}
+
+async fn provider(client: &reqwest::Client, rpc: &str, contract: &str, height: u64) -> Provider {
     let at = At {
         client,
         rpc,
@@ -233,22 +317,29 @@ async fn provider(
     };
     match at.read().await {
         Ok((state, entries)) => Provider {
-            rpc,
+            rpc: rpc.to_owned(),
             state: Some(state),
             error: None,
             entries,
         },
-        Err(e) => Provider {
-            rpc,
-            state: None,
-            error: Some(format!("{e:#}")),
-            entries: Vec::new(),
-        },
+        Err(e) => silent(rpc, &e),
     }
 }
 
-/// Reads the contract and all its entries from both providers at once, at the lower of their final heights.
-pub async fn observe(contract: &str) -> Result<Observation> {
+async fn concurrently<T: Send + 'static>(
+    tasks: impl IntoIterator<Item = impl Future<Output = T> + Send + 'static>,
+) -> Result<Vec<T>> {
+    let handles: Vec<_> = tasks.into_iter().map(tokio::spawn).collect();
+    let mut out = Vec::with_capacity(handles.len());
+    for handle in handles {
+        out.push(handle.await?);
+    }
+    Ok(out)
+}
+
+/// Reads the contract and all its entries from every provider at once, at the lowest final height
+/// among those that answer.
+pub async fn observe(contract: &str, rpcs: &[String]) -> Result<Observation> {
     ensure!(
         valid_account(contract),
         "{contract} is not a NEAR account id"
@@ -258,24 +349,39 @@ pub async fn observe(contract: &str) -> Result<Observation> {
         .timeout(Duration::from_secs(30))
         .user_agent(USER_AGENT)
         .build()?;
-    let [one, two] = RPCS;
-    let (h1, h2) = tokio::try_join!(final_height(&client, one), final_height(&client, two))?;
-    let height = h1.min(h2);
-    let (p1, p2) = tokio::join!(
-        provider(&client, one, contract, height),
-        provider(&client, two, contract, height)
-    );
-    let providers = vec![p1, p2];
-    let first = &providers[0];
-    let agree = first.state.is_some()
-        && providers
+    let heights = concurrently(rpcs.iter().map(|rpc| {
+        let (client, rpc) = (client.clone(), rpc.clone());
+        async move { final_height(&client, &rpc).await }
+    }))
+    .await?;
+    let reached = heights.iter().filter(|h| h.is_ok()).count();
+    if reached < QUORUM {
+        let errors: Vec<String> = heights
             .iter()
-            .all(|p| p.state == first.state && p.entries == first.entries);
-    let agreed = first
-        .state
-        .clone()
-        .filter(|_| agree)
-        .map(|s| (s, first.entries.clone()));
+            .filter_map(|h| h.as_ref().err().map(|e| format!("{e:#}")))
+            .collect();
+        bail!(
+            "{reached} of {} providers reached, {QUORUM} needed: {}",
+            rpcs.len(),
+            errors.join("; ")
+        );
+    }
+    let height = heights
+        .iter()
+        .filter_map(|h| h.as_ref().ok().copied())
+        .min()
+        .context("no height")?;
+    let providers = concurrently(rpcs.iter().zip(heights).map(|(rpc, h)| {
+        let (client, rpc, contract) = (client.clone(), rpc.clone(), contract.to_owned());
+        async move {
+            match h {
+                Ok(_) => provider(&client, &rpc, &contract, height).await,
+                Err(e) => silent(&rpc, &e),
+            }
+        }
+    }))
+    .await?;
+    let agreed = agreeing(&providers);
     Ok(Observation {
         height,
         providers,
@@ -289,13 +395,18 @@ pub fn sorted(mut kids: Vec<String>) -> Vec<String> {
 }
 
 /// The mirror against a local feed's keys and entry hashes.
-pub async fn check(contract: &str, kids: Vec<String>, local: &[String]) -> Result<Report> {
+pub async fn check(
+    contract: &str,
+    kids: Vec<String>,
+    local: &[String],
+    rpcs: &[String],
+) -> Result<Report> {
     let kids = sorted(kids);
     let Observation {
         height,
         providers,
         agreed,
-    } = observe(contract).await?;
+    } = observe(contract, rpcs).await?;
     let state = agreed.map(|(s, _)| s);
     let locked = state.as_ref().is_some_and(|s| s.keys == 0);
     let same_keys = state.as_ref().is_some_and(|s| s.kids == kids);
@@ -357,6 +468,65 @@ mod tests {
             compare(Some(&head(0, String::new())), &feed),
             Standing::Forked { seq: 0 }
         );
+    }
+
+    fn state(head: u64) -> State {
+        State {
+            code_hash: "code".into(),
+            keys: 0,
+            kids: vec!["a".into()],
+            head: Some(Head {
+                seq: head,
+                sha256: "ab".repeat(32),
+            }),
+        }
+    }
+
+    #[test]
+    fn two_answers_alike_are_needed_and_none_may_differ() {
+        let up = |rpc, head| Provider::answered(rpc, Some(state(head)), None);
+        let down = |rpc| Provider::answered(rpc, None, Some("429"));
+        let all = agreeing(&[up("a", 46), up("b", 46), up("c", 46)]);
+        assert_eq!(all.map(|(s, _)| s), Some(state(46)));
+        assert!(agreeing(&[up("a", 46), down("b"), up("c", 46)]).is_some());
+        assert!(agreeing(&[down("a"), up("b", 46), up("c", 46)]).is_some());
+        assert!(agreeing(&[up("a", 46), down("b"), down("c")]).is_none());
+        assert!(agreeing(&[up("a", 46), up("b", 46), up("c", 45)]).is_none());
+        assert!(agreeing(&[up("a", 45), down("b"), up("c", 46)]).is_none());
+        assert!(agreeing(&[down("a"), down("b")]).is_none());
+        assert!(agreeing(&[]).is_none());
+    }
+
+    #[test]
+    fn rpc_replaces_the_providers() {
+        let built_in = providers(&[]).unwrap();
+        assert_eq!(built_in.len(), 3);
+        assert!(
+            !built_in
+                .iter()
+                .any(|r| r.contains("archival-rpc.testnet.near.org"))
+        );
+        let given = [
+            "rpc.testnet.fastnear.com".to_owned(),
+            "api.zan.top/near-testnet".to_owned(),
+        ];
+        assert_eq!(providers(&given).unwrap(), given);
+        let one = ["a.example".to_owned(), "a.example".to_owned()];
+        assert!(format!("{:#}", providers(&one).unwrap_err()).contains("1 distinct"));
+        for bad in [
+            "https://a.example",
+            "a.example:8443",
+            "a.example/x?y=1",
+            "a.example/../b",
+            "localhost",
+            "A.example",
+            ".a.example",
+        ] {
+            assert!(
+                providers(&[bad.to_owned(), "b.example".to_owned()]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
