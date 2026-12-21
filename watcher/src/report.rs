@@ -10,6 +10,7 @@ pub struct Report {
     pub signing_address: String,
     pub signing_algo: String,
     pub request_nonce: String,
+    #[serde(default)]
     pub intel_quote: String,
     #[serde(default)]
     pub tls_cert_fingerprint: Option<String>,
@@ -23,6 +24,17 @@ pub struct Report {
     pub ohttp_key_config: Option<String>,
     #[serde(default)]
     pub ohttp_attestation: Option<OhttpAttestation>,
+    /// AMD SEV-SNP or Intel TDX evidence that NEAR verifies with its SDK only, never through
+    /// `intel_quote`: set when the field is present, even empty or null.
+    #[serde(default, deserialize_with = "present")]
+    pub dstack_attestation: bool,
+}
+
+/// Why a report carrying `dstack_attestation` is not appraised from its `intel_quote`.
+pub const SDK_ONLY: &str = "the report carries dstack_attestation, which NEAR verifies with its SDK only: intel_quote not appraised";
+
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 /// The report signer's signature over the OHTTP key configuration.
@@ -78,5 +90,47 @@ impl Report {
 
     pub fn vm_config(&self) -> anyhow::Result<VmConfig> {
         serde_json::from_str(&self.info.vm_config).context("vm_config is not a dstack VmConfig")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn report(edit: impl FnOnce(&mut Value)) -> Report {
+        let mut value = json!({
+            "signing_address": "0x01",
+            "signing_algo": "ecdsa",
+            "request_nonce": "00",
+            "intel_quote": "",
+            "info": {
+                "app_id": "a", "instance_id": "i", "app_name": "n", "vm_config": "{}",
+                "tcb_info": { "app_compose": "{}", "event_log": [] },
+            },
+        });
+        edit(&mut value);
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn dstack_attestation_is_seen_even_empty_or_null() {
+        assert!(!report(|_| {}).dstack_attestation);
+        for field in [json!("0a1b"), json!(""), Value::Null, json!({})] {
+            assert!(report(|r| r["dstack_attestation"] = field).dstack_attestation);
+        }
+    }
+
+    #[test]
+    fn a_report_without_intel_quote_parses() {
+        let report = report(|r| {
+            r.as_object_mut().unwrap().remove("intel_quote");
+            r["dstack_attestation"] = "0a1b".into();
+        });
+        assert_eq!(
+            (report.intel_quote.as_str(), report.dstack_attestation),
+            ("", true)
+        );
     }
 }

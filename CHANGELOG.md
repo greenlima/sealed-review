@@ -5,6 +5,21 @@ Each release of the watcher. Every feed entry names the build that drafted it in
 NEAR hackathon is `0.1.0`, the tag
 [`submission-2026-11-14`](https://github.com/greenlima/sealed-review/tree/submission-2026-11-14).
 
+## 0.3.1 (21 December 2026)
+
+Since 21 December 2026 a NEAR model report may carry `dstack_attestation`: AMD SEV-SNP or Intel TDX evidence
+that NEAR says to verify with its SDK only, never falling back to the report's Intel quote. The watcher now
+fails closed on it.
+
+- A report that carries `dstack_attestation`, even empty, is not appraised from its `intel_quote`:
+  `quote_signature` names the field, and it, `tcb_status` and every check that needs a verified quote stay
+  unknown, so the machine's review cannot pass and `watcher ask` never encrypts to its key. A report
+  without `intel_quote` reads as one with an empty quote.
+- `watcher drift` reports a reviewed machine whose report carries the field as a change (`evidence`), and
+  does not compare its boot measurements.
+- Entries are unchanged: every earlier release verifies the feed as before. GLM 5.3 Flash's reports did not
+  carry the field on 21 December.
+
 ## 0.3.0 (19 December 2026)
 
 Requests through NEAR's gateway use its encryption version 4 and are shown only when the reviewed model

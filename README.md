@@ -1,6 +1,6 @@
 # Countersign
 
-> This is `main`, release `0.3.0`: see [Releases](#releases).
+> This is `main`, release `0.3.1`: see [Releases](#releases).
 
 Confidential AI asks you to trust that the provider's hardware runs the code it claims, and the provider
 usually issues that evidence itself. A receipt proves afterwards what a machine signed; Countersign decides
@@ -55,6 +55,9 @@ Licensed under the [Apache License 2.0](LICENSE). Report a vulnerability private
 Every feed entry names the build that drafted it. [CHANGELOG.md](CHANGELOG.md) lists each release in full, and
 [ROADMAP.md](ROADMAP.md) what comes next.
 
+- `0.3.1` (21 Dec): a NEAR report that carries `dstack_attestation` (AMD SEV-SNP or Intel TDX evidence that
+  only NEAR's SDK verifies) is no longer appraised from its Intel quote: its quote checks stay unknown, so the
+  machine cannot pass and `ask` never encrypts to its key; `drift` reports the field as a change.
 - `0.3.0` (19 Dec): `watcher ask` speaks NEAR's end-to-end encryption version 4 and shows an answer only
   if the reviewed model key signed it. `drift` reports a new TLS key on a reviewed machine; `gateway check
   --previous` names what changed in the gateway's compose. `verify`, `mirror` and the gate's refusals read as one screen, and the public check runs four

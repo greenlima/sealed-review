@@ -32,7 +32,7 @@ trust is built, from the CPU to the keys.
 
 | Link | Check | Passes when |
 | --- | --- | --- |
-| 1 Hardware root | `quote_signature`* | The TDX quote verifies against Intel's PCK certificate chain and collateral fetched from Intel at fetch time. |
+| 1 Hardware root | `quote_signature`* | The TDX quote verifies against Intel's PCK certificate chain and collateral fetched from Intel at fetch time. A report that carries `dstack_attestation`, which NEAR verifies with its SDK only, is not appraised from its quote: this check and every check on a verified quote stay unknown. |
 | 2 Patch level | `tcb_status`* | Intel's standard collateral rates the platform `UpToDate`; `SWHardeningNeeded` warns; anything else fails. |
 | | `collateral_early` | Intel's early collateral stream gives the same rating; a difference warns, since it announces the next standard rating. |
 | | `collateral_second_opinion` | A second collateral source (Phala's cache) gives the same rating; a difference warns. |

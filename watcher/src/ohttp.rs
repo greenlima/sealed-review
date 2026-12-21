@@ -50,7 +50,9 @@ pub fn parse(bytes: &[u8]) -> Result<KeyConfig> {
         );
     }
     let symmetric = algorithms
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| {
             (
                 u16::from_be_bytes([c[0], c[1]]),

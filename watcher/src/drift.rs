@@ -24,6 +24,8 @@ const RTMR3: &str = "RTMR3 (application and runtime events)";
 const FROM_IMAGE: [&str; 4] = [MRTD, RTMR0, RTMR1, RTMR2];
 const LAUNCHER_LOG: &str = "launcher log";
 const TLS_KEY: &str = "TLS key";
+const EVIDENCE: &str = "evidence";
+const QUOTED: [&str; 5] = [MRTD, RTMR0, RTMR1, RTMR2, RTMR3];
 
 /// One thing that differs from the verdict: what it is, as reviewed, and as reached now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -125,6 +127,8 @@ pub struct Observed {
     pub boot: Boot,
     /// SHA-256 of the TLS key the report attests.
     pub tls_key: Option<String>,
+    /// The report carries `dstack_attestation`, so its boot measurements were not read.
+    pub sdk_only: bool,
 }
 
 impl Observed {
@@ -141,6 +145,7 @@ impl Observed {
                 .tls_cert_fingerprint
                 .as_deref()
                 .map(str::to_ascii_lowercase),
+            sdk_only: report.dstack_attestation,
         })
     }
 }
@@ -152,9 +157,13 @@ fn tls_change(reviewed: Option<&str>, now: Option<&str>) -> Option<Change> {
 }
 
 pub fn boot(report: &Report) -> Result<Boot> {
-    let quote = hex::decode(&report.intel_quote).context("intel_quote is not hex")?;
-    let quote = Quote::parse(&quote).context("intel_quote does not parse")?;
-    let td = quote.report.as_td10();
+    let quote = if report.dstack_attestation {
+        None
+    } else {
+        let bytes = hex::decode(&report.intel_quote).context("intel_quote is not hex")?;
+        Some(Quote::parse(&bytes).context("intel_quote does not parse")?)
+    };
+    let td = quote.as_ref().and_then(|q| q.report.as_td10());
     Ok(Boot {
         compose_hash: Some(hex::encode(Sha256::digest(
             report.info.tcb_info.app_compose.as_bytes(),
@@ -225,9 +234,14 @@ fn workload_changes(before: Option<&Workload>, now: Option<&Workload>) -> Vec<Ch
 /// measurements it determines, and RTMR3 alone means a restart or new runtime events.
 fn meaning(changes: &[Change]) -> Vec<String> {
     let new_image = changes.iter().any(|c| c.what == OS_IMAGE);
+    let sdk_only = changes.iter().any(|c| c.what == EVIDENCE);
     let means = changes.iter().filter_map(|c| match c.what.as_str() {
         COMPOSE => Some("new compose"),
         OS_IMAGE => Some("new OS image"),
+        EVIDENCE => Some(
+            "the report carries dstack_attestation, which only NEAR's SDK verifies: its boot measurements are not compared",
+        ),
+        what if QUOTED.contains(&what) && sdk_only => None,
         what if FROM_IMAGE.contains(&what) && new_image => None,
         MRTD => Some("new firmware"),
         RTMR0 => Some("new virtual hardware or firmware configuration"),
@@ -286,6 +300,9 @@ fn seen(reviewed: &Reviewed, now: &Observed) -> Seen {
         reviewed.tls_key.as_deref(),
         now.tls_key.as_deref(),
     ));
+    if now.sdk_only {
+        changes.push(Change::new(EVIDENCE, "intel_quote", "dstack_attestation"));
+    }
     if changes.is_empty() {
         return Seen::Unchanged { scope };
     }
@@ -389,6 +406,7 @@ mod tests {
             workload,
             boot: booted("c1", "a"),
             tls_key: None,
+            sdk_only: false,
         }
     }
 
@@ -457,6 +475,30 @@ mod tests {
         );
         assert_eq!(drift.reached, ["i1", "i2", "i4", "i9"]);
         assert_eq!(drift.changed_instances, ["i2"]);
+    }
+
+    #[test]
+    fn dstack_attestation_is_a_change_its_measurements_unread() {
+        let mut report: serde_json::Value =
+            serde_json::from_str(&crate::bundle::sample("i1", "aa", 0).report).unwrap();
+        report["dstack_attestation"] = "0a1b".into();
+        let report = Report::parse(&report.to_string()).unwrap();
+        let now = Observed::read("machine", report).unwrap();
+        assert_eq!((now.boot.mrtd.as_ref(), now.sdk_only), (None, true));
+        let mut machine = reviewed("a", "i1", None);
+        machine.boot = Boot {
+            mrtd: Some("td".into()),
+            rtmr: booted("c1", "a").rtmr,
+            ..now.boot.clone()
+        };
+        let drift = compare(&current(vec![machine]), &[now], 9);
+        let Seen::Changed { means, changes, .. } = &drift.machines[0] else {
+            panic!("{:?}", drift.machines);
+        };
+        assert!(changes.contains(&Change::new(EVIDENCE, "intel_quote", "dstack_attestation")));
+        assert_eq!(means.len(), 1, "{means:?}");
+        assert!(means[0].starts_with("the report carries dstack_attestation"));
+        assert_eq!(drift.changed_instances, ["i1"]);
     }
 
     #[test]

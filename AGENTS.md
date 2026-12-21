@@ -63,7 +63,7 @@ reviewing does not need them.
 | Claim | Code | Shown by |
 | --- | --- | --- |
 | A verdict is fail-closed: any fail is `contraindicated`; a required check missing, duplicated or unknown gives `none`; any warn gives `warning` | `watcher/src/verdict.rs` (`tier`) | tests `one_fail_contraindicates`, `missing_required_is_none`, `duplicated_required_is_none`, `unknown_required_is_none`, `warn_lowers_to_warning` |
-| The TDX quote is verified with collateral fetched from Intel at fetch time, compared with Intel's early stream and a second source | `watcher/src/quote.rs` | checks `quote_signature`, `tcb_status`, `collateral_early`, `collateral_second_opinion` in `watcher check` |
+| The TDX quote is verified with collateral fetched from Intel at fetch time, compared with Intel's early stream and a second source | `watcher/src/quote.rs` | checks `quote_signature`, `tcb_status`, `collateral_early`, `collateral_second_opinion` in `watcher check`; a report with `dstack_attestation` leaves them unknown (`report.rs`, `review.rs`) |
 | MRTD and RTMR0–2 are recomputed from the published OS image, fetched and checked against its declared hash | `watcher/src/image.rs`, `watcher/src/measure.rs` | checks `os_image`, `measurements` |
 | The event log replays to all four RTMRs, and every application event recomputes | `watcher/src/events.rs` | checks `rtmr_replay`, `rtmr3_events` |
 | No debug or unexpected TD attribute; CPU features match the image's record | `watcher/src/attributes.rs` | checks `td_attributes`, `xfam` |

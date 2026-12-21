@@ -120,6 +120,14 @@ fn added_advisories<'a>(reference: &[String], other: &'a [String]) -> Vec<&'a st
         .collect()
 }
 
+/// Links 1–2 left open: the quote is not appraised, for `reason`.
+pub fn unappraised(reason: &str) -> Vec<Check> {
+    vec![
+        Check::new(1, "quote_signature", Status::Unknown, reason),
+        Check::new(2, "tcb_status", Status::Unknown, "quote not verified"),
+    ]
+}
+
 /// Links 1–2: the quote's signature chain and its TCB status, from Intel's standard collateral,
 /// compared with Intel's early stream and with Phala's cache.
 pub fn checks(bundle: &Bundle, quote: &[u8]) -> (Vec<Check>, Option<Appraisal>) {

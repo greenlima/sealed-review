@@ -8,7 +8,7 @@ use crate::bundle::{Bundle, Source, Stream};
 use crate::image::Images;
 use crate::launcher::Workload;
 use crate::ohttp::{self, KeyConfig};
-use crate::report::Report;
+use crate::report::{Report, SDK_ONLY};
 use crate::verdict::{self, Check, Status, Tier, tier};
 use crate::{attributes, binding, compose, events, gpu, kms, launcher, measure, quote, registry};
 
@@ -122,10 +122,14 @@ pub fn review(bundle: &Bundle, images: &Images) -> Result<Review> {
 pub fn machine(bundle: &Bundle, images: &Images, role: Role, extra: Vec<Check>) -> Result<Review> {
     let report =
         Report::parse(&bundle.report).context("report is not a NEAR attestation report")?;
-    let quote_bytes = hex::decode(&report.intel_quote).context("intel_quote is not hex")?;
     let vm = report.vm_config()?;
 
-    let (mut checks, appraisal) = quote::checks(bundle, &quote_bytes);
+    let (mut checks, appraisal) = if report.dstack_attestation {
+        (quote::unappraised(SDK_ONLY), None)
+    } else {
+        let quote = hex::decode(&report.intel_quote).context("intel_quote is not hex")?;
+        quote::checks(bundle, &quote)
+    };
     let td = appraisal.as_ref().map(|a| a.td);
 
     match &td {
@@ -246,6 +250,37 @@ pub fn sample(instance_id: &str, tls_key: Option<String>, fetched_at: u64) -> Re
             .filter(|id| **id != "listed_repeatedly")
             .map(|id| Check::new(5, id, Status::Pass, "test"))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod sample {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn dstack_attestation_leaves_every_quote_check_open() {
+        let mut bundle = crate::bundle::sample("i1", &"aa".repeat(32), 0);
+        let mut report: serde_json::Value = serde_json::from_str(&bundle.report).unwrap();
+        report["dstack_attestation"] = "".into();
+        bundle.report = report.to_string();
+        let images = Images::Cache(PathBuf::from("/nonexistent"));
+        let review = machine(&bundle, &images, Role::Candidate, Vec::new()).unwrap();
+        let status = |id: &str| review.checks.iter().find(|c| c.id == id).map(|c| c.status);
+        let signature = review
+            .checks
+            .iter()
+            .find(|c| c.id == "quote_signature")
+            .unwrap();
+        assert_eq!(
+            (signature.status, signature.detail.as_str()),
+            (Status::Unknown, SDK_ONLY)
+        );
+        for (_, id) in QUOTE_DEPENDENT {
+            assert_eq!(status(id), Some(Status::Unknown), "{id}");
+        }
+        assert!(matches!(review.tier, Tier::None | Tier::Contraindicated));
     }
 }
 
