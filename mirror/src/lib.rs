@@ -511,8 +511,12 @@ mod tests {
 
         /// A compact JWS as `watcher seal` writes it, with `s` low or high as asked.
         fn jws(&self, kid: &str, claims: &Value, high_s: bool) -> String {
-            let header =
-                URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"ES256","typ":"JWT","kid":"{kid}"}}"#));
+            let header = json!({ "alg": "ES256", "typ": "JWT", "kid": kid });
+            self.jws_with(&header, claims, high_s)
+        }
+
+        fn jws_with(&self, header: &Value, claims: &Value, high_s: bool) -> String {
+            let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(header).unwrap());
             let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
             let input = format!("{header}.{payload}");
             let mut sig: [u8; 64] = self
@@ -624,6 +628,28 @@ mod tests {
         );
         assert_eq!(f.mirror.hosts().len(), 2);
         assert!(get_logs()[0].contains(r#""event":"append""#));
+    }
+
+    /// The ML-DSA-65 signatures and key changes of later entries pass this contract.
+    #[test]
+    fn post_quantum_fields_are_ignored() {
+        let mut f = Fixture::new();
+        f.append(&f.next(HOST, "warning"));
+        let mut claims = f.next(HOST, "affirming");
+        claims["sr_feed"]["adds"] =
+            json!({ "alg": "ML-DSA-65", "kid": "new", "key": "AAAA", "reason": "YubiKey C" });
+        claims["sr_feed"]["drops"] = json!({ "kid": "old", "reason": "replaced" });
+        let header = json!({
+            "alg": "ES256",
+            "typ": "JWT",
+            "kid": f.kid,
+            "sr_sigs": [{ "alg": "ML-DSA-65", "kid": "old", "sig": "AAAA" }],
+        });
+        call_from("relay.testnet", NearToken::from_near(1));
+        let jws = f.signer.jws_with(&header, &claims, false);
+        assert_eq!(f.mirror.append(jws), 2);
+        assert_eq!(f.mirror.latest(HOST.into()).unwrap().status, "affirming");
+        assert_eq!(f.append(&f.next(HOST, "none")), 3);
     }
 
     #[test]

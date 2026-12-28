@@ -1,0 +1,7 @@
+{
+  "provider": ["nearaidev/", "nearai/"],
+  "proxy": "nearaidev/vllm-proxy-rs",
+  "model": "MODEL_NAME",
+  "upstream": ["VLLM_BACKEND_URLS", "VLLM_BASE_URL"],
+  "metrics": ["nvcr.io/nvidia/k8s/dcgm-exporter"]
+}

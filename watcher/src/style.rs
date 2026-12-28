@@ -7,9 +7,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::drift::{Change, Drift, Seen};
-use crate::feed::{Current, METHOD, OpenCheck, Summary};
+use crate::feed::{ALG, Current, METHOD, OpenCheck, Summary};
 use crate::gate::{Pass, Refusal, Signer, scope_name};
 use crate::mirror::{Report, Standing, State};
+use crate::models::{Listing, Machine, Reason, Since};
+use crate::routes;
 use crate::verdict::{Status, Tier};
 
 /// 256-colour codes, so the colours do not depend on the terminal's scheme.
@@ -104,14 +106,14 @@ impl Style {
 
     /// The gate's verdict, then a table of the checks it did not pass.
     pub fn passed(self, pass: &Pass) -> String {
-        let machines = pass.tls_keys.len();
+        let keys = pass.tls_keys.len();
         let gate = format!(
-            "{} {}  entry {} · {} · {machines} reviewed machine{}\n",
+            "{} {}  entry {} · {} · {keys} reviewed TLS key{}\n",
             self.ok(),
             self.paint(BOLD, "gate passed"),
             pass.seq,
             self.tier(pass.status),
-            plural(machines)
+            plural(keys)
         );
         format!("{gate}{}", self.checks(&pass.open))
     }
@@ -208,8 +210,9 @@ impl Style {
         )
     }
 
-    /// The server key the answer came over and, through the gateway, the model key it was sealed to.
-    pub fn served(self, tls_key: &str, model_key: Option<&str>) -> String {
+    /// The server key the answer came over and, through the gateway, the key it was sealed to: one
+    /// instance's own, or the model key every instance shares.
+    pub fn served(self, tls_key: &str, model_key: Option<&str>, instance: Option<&str>) -> String {
         let mut out = format!(
             "{} answered on the connection with TLS key {}\n",
             self.ok(),
@@ -217,21 +220,29 @@ impl Style {
         );
         if let Some(key) = model_key {
             out.push_str(&format!(
-                "{} end-to-end encrypted to model key {}\n",
+                "{} end-to-end encrypted to {} {}\n",
                 self.ok(),
+                holder(instance, "the shared model key"),
                 self.paint(CYAN, key)
+            ));
+        }
+        if let Some(id) = instance {
+            out.push_str(&format!(
+                "  wherever the gateway forwarded it, only instance {} can read this request or sign its answer, so forwarding_observable does not apply to it\n",
+                short(id)
             ));
         }
         out
     }
 
     /// Who signed a stream, or why it carries no signature.
-    pub fn signed(self, signed: &anyhow::Result<Signer>) -> String {
+    pub fn signed(self, signed: &anyhow::Result<Signer>, instance: Option<&str>) -> String {
         let warn = self.paint(YELLOW, "▲");
         match signed {
             Ok(Signer::Model(key)) => format!(
-                "{} signed by model key {}",
+                "{} signed by {} {}",
                 self.ok(),
+                holder(instance, "model key"),
                 self.paint(CYAN, &key[..16])
             ),
             Ok(Signer::Gateway(key)) => format!(
@@ -261,7 +272,6 @@ impl Style {
     /// reviewed and now, then whether a new review is due.
     pub fn drift(self, drifts: &[Drift]) -> String {
         let mut out = String::new();
-        let mut changed = 0;
         for d in drifts {
             out.push_str(&format!(
                 "{}  {}\n",
@@ -269,24 +279,19 @@ impl Style {
                 self.paint(DIM, &format!("entry {}", d.seq))
             ));
             for seen in &d.machines {
-                if matches!(seen, Seen::Changed { .. }) {
-                    changed += 1;
-                }
                 out.push_str(&self.seen(seen));
+            }
+            if let Some(logs) = &d.logs {
+                out.push_str(&format!("  {}\n", self.paint(DIM, logs)));
             }
             out.push('\n');
         }
-        let result = match changed {
-            0 => self.paint(
+        let result = match crate::drift::due(drifts) {
+            None => self.paint(
                 GREEN,
                 "✓ every reviewed machine reached matches its verdict",
             ),
-            n => format!(
-                "{} {n} reviewed machine{} changed since {} verdict",
-                self.paint(RED, "✗ a new review is due:"),
-                plural(n),
-                if n == 1 { "its" } else { "their" }
-            ),
+            Some(reasons) => format!("{} {reasons}", self.paint(RED, "✗ a new review is due:")),
         };
         out.push_str(&result);
         out.push('\n');
@@ -301,9 +306,18 @@ impl Style {
         let keys: Vec<String> = summary
             .keys
             .iter()
-            .map(|k| match k.retired_by {
-                Some(seq) => format!("{} (retired by entry {seq})", short(&k.kid)),
-                None => short(&k.kid).to_owned(),
+            .map(|k| {
+                let mut name = match k.alg {
+                    ALG => short(&k.kid).to_owned(),
+                    alg => format!("{alg} {}", short(&k.kid)),
+                };
+                if let Some(seq) = k.added_by {
+                    name.push_str(&format!(" (added by entry {seq})"));
+                }
+                match k.retired_by {
+                    Some(seq) => format!("{name} (retired by entry {seq})"),
+                    None => name,
+                }
             })
             .collect();
         let mut out = format!(
@@ -363,6 +377,15 @@ impl Style {
                 c.open.len(),
                 self.expiry(c, now)
             ));
+            out.extend(c.neighbours.iter().map(|n| {
+                format!(
+                    "      {}  {} runs beside it on {}, named by {}\n",
+                    self.paint(colour(n.status), label(n.status)),
+                    n.service,
+                    scope_name(&n.machine),
+                    n.check
+                )
+            }));
         }
         out.push_str(&self.paint(
             DIM,
@@ -407,7 +430,180 @@ impl Style {
         )
     }
 
-    /// `mirror`'s summary: each provider's view, then agreement, lock, keys and standing.
+    /// `models`' listing: each machine with its models and what its launcher log leaves running,
+    /// then the models left out and what changed since the previous run.
+    pub fn models(self, listing: &Listing) -> String {
+        let mut out = format!(
+            "{}  {}\n  {} of {} catalog models on {} machine{}, as the answers state\n",
+            self.paint(BOLD, "NEAR's sealed models"),
+            self.paint(DIM, &utc(listing.fetched_at)),
+            listing.sealed.len(),
+            listing.catalog,
+            listing.machines.len(),
+            plural(listing.machines.len())
+        );
+        for m in &listing.machines {
+            out.push_str(&format!(
+                "\n{}  {}\n",
+                self.paint(BOLD, &format!("{}…", prefix(&m.info.instance_id, 12))),
+                self.paint(
+                    DIM,
+                    &format!(
+                        "{} · compose {} · {} model{}",
+                        m.info.app_name,
+                        prefix(&m.info.compose_hash, 8),
+                        m.models.len(),
+                        plural(m.models.len())
+                    )
+                )
+            ));
+            out.extend(m.models.iter().map(|model| match routes::listed(model) {
+                true => format!("  {model}  {}\n", self.paint(GREEN, "in the feed")),
+                false => format!("  {model}\n"),
+            }));
+            if m.sdk_only {
+                out.push_str(&format!(
+                    "  {} its answers carry dstack_attestation, which NEAR verifies with its SDK only: no review by this build passes it\n",
+                    self.paint(YELLOW, "▲")
+                ));
+            }
+            if let Some(evidence) = &m.evidence {
+                out.push_str(&format!("    {}\n", self.paint(DIM, &evidence.describe())));
+            }
+            out.push_str(&self.models_running(m));
+        }
+        let width = listing
+            .excluded
+            .iter()
+            .filter(|e| e.reason != Reason::Incognito)
+            .map(|e| e.model.len())
+            .max()
+            .unwrap_or_default();
+        out.push_str(&format!("\n{}\n", self.paint(BOLD, "excluded")));
+        for e in listing
+            .excluded
+            .iter()
+            .filter(|e| e.reason != Reason::Incognito)
+        {
+            let why = match e.reason {
+                Reason::NoReport => format!("no machine: {}", e.detail.as_deref().unwrap_or("")),
+                _ => "a third party's machine, under its own attestation".to_owned(),
+            };
+            out.push_str(&format!(
+                "  {} {}  {why}\n",
+                self.paint(YELLOW, "▲"),
+                pad(&e.model, width)
+            ));
+        }
+        let incognito = listing
+            .excluded
+            .iter()
+            .filter(|e| e.reason == Reason::Incognito)
+            .count();
+        out.push_str(&format!(
+            "  {} {incognito} model{} with no TEE evidence from the gateway, served at the vendor (Incognito); --json lists them with the gateway's reason\n",
+            self.paint(DIM, "·"),
+            plural(incognito)
+        ));
+        for model in &listing.listed_unsealed {
+            out.push_str(&format!(
+                "  {} {model}  in the feed's routes, but not sealed in this run\n",
+                self.paint(YELLOW, "▲")
+            ));
+        }
+        out.push_str(&self.models_deprecated(listing));
+        if let Some(since) = &listing.since_previous {
+            out.push_str(&self.models_since(since));
+        }
+        out
+    }
+
+    fn models_deprecated(self, listing: &Listing) -> String {
+        if listing.deprecated.is_empty() {
+            return String::new();
+        }
+        let mut out = format!("\n{}\n", self.paint(BOLD, "deprecated"));
+        for d in &listing.deprecated {
+            let successor = d
+                .successor
+                .as_deref()
+                .map_or_else(String::new, |s| format!(", successor {s}"));
+            let (mark, routes) = match d.listed {
+                true => (self.paint(YELLOW, "▲"), "; in the feed's routes"),
+                false => (self.paint(DIM, "·"), ""),
+            };
+            out.push_str(&format!(
+                "  {mark} {}  from {}{successor}{routes}\n",
+                d.model, d.date
+            ));
+        }
+        out
+    }
+
+    fn models_running(self, m: &Machine) -> String {
+        let head = format!("{} launcher log action{}", m.actions, plural(m.actions));
+        if m.deployments.is_empty() {
+            return format!(
+                "  {}\n",
+                self.paint(DIM, &format!("{head}, nothing left running"))
+            );
+        }
+        let mut out = format!(
+            "  {}\n",
+            self.paint(DIM, &format!("{head}, leaving running:"))
+        );
+        for d in &m.deployments {
+            let sha = d
+                .release
+                .sha256
+                .as_deref()
+                .map_or("no SHA-256", |s| prefix(s, 8));
+            let unsure = match d.maybe_removed.as_slice() {
+                [] => String::new(),
+                removed => format!(
+                    "; may have been removed (project not logged): {}",
+                    removed.join(", ")
+                ),
+            };
+            out.push_str(&format!(
+                "    {}\n",
+                self.paint(
+                    DIM,
+                    &format!("{} {sha}: {}{unsure}", d.file, d.services.join(", "))
+                )
+            ));
+        }
+        out
+    }
+
+    fn models_since(self, since: &Since) -> String {
+        let mut out = format!(
+            "\n{}  {}\n",
+            self.paint(BOLD, "since the previous run"),
+            self.paint(DIM, &utc(since.previous_fetched_at))
+        );
+        let lines = [
+            ("+", GREEN, "new in the catalog", &since.models_added),
+            ("-", RED, "gone from the catalog", &since.models_removed),
+            ("+", GREEN, "sealed", &since.sealed_added),
+            ("-", RED, "no longer sealed", &since.sealed_removed),
+            ("+", GREEN, "new machines", &since.machines_added),
+            ("-", RED, "machines gone", &since.machines_removed),
+            ("▲", YELLOW, "newly deprecated", &since.deprecated_added),
+        ];
+        for (mark, code, what, list) in lines.iter().filter(|l| !l.3.is_empty()) {
+            out.push_str(&format!(
+                "  {} {what}: {}\n",
+                self.paint(code, mark),
+                list.join(", ")
+            ));
+        }
+        if !since.changed() {
+            out.push_str(&format!("  {} nothing changed\n", self.ok()));
+        }
+        out
+    }
+
     pub fn mirror(self, report: &Report) -> String {
         let bad = |text: &str| format!("  {} {text}\n", self.paint(RED, "✗"));
         let good = |text: &str| format!("  {} {text}\n", self.ok());
@@ -468,6 +664,11 @@ impl Style {
         out.push_str(&match report.same_keys {
             true => good("holds this feed's keys"),
             false => bad("holds feed keys other than this feed's"),
+        });
+        out.push_str(&match report.same_checkpoint {
+            None => String::new(),
+            Some(true) => good("holds this feed's checkpoint"),
+            Some(false) => bad("holds a checkpoint other than this feed's"),
         });
         out.push_str(&match &report.standing {
             Some(Standing::InSync) => good("in sync with this feed"),
@@ -531,13 +732,20 @@ impl Style {
                 self.paint(DIM, &format!("(booted as {} was)", scope_name(of))),
                 &[],
             ),
-            Seen::NotReviewed { role, instance_id } => (
-                "· not reviewed",
-                DIM,
-                format!("{role} {}", &instance_id[..instance_id.len().min(8)]),
-                self.paint(DIM, "(not in the verdict)"),
-                &[],
-            ),
+            Seen::NotReviewed {
+                role,
+                instance_id,
+                admitted,
+            } => {
+                let name = format!("{role} {}", &instance_id[..instance_id.len().min(8)]);
+                if *admitted {
+                    let note = self.paint(BOLD, "in no verdict, and the gate admits it");
+                    ("▲ not reviewed", YELLOW, name, note, &[])
+                } else {
+                    let note = self.paint(DIM, "(not in the verdict)");
+                    ("· not reviewed", DIM, name, note, &[])
+                }
+            }
             Seen::NotReached { scope } => {
                 ("· not reached", DIM, scope_name(scope), String::new(), &[])
             }
@@ -621,20 +829,24 @@ fn shade(tier: Tier) -> (&'static str, &'static str) {
 
 /// A feed key's id cut to its first 8 characters.
 fn short(kid: &str) -> &str {
-    kid.get(..8).unwrap_or(kid)
+    prefix(kid, 8)
 }
 
-/// Seconds since the Unix epoch as a UTC date and time to the minute (Hinnant's civil-from-days).
+/// Whose key: one instance's own, named by the start of its id, or `shared` when none is named.
+fn holder(instance: Option<&str>, shared: &str) -> String {
+    instance.map_or_else(
+        || shared.to_string(),
+        |id| format!("instance {}'s own key", short(id)),
+    )
+}
+
+fn prefix(text: &str, n: usize) -> &str {
+    text.get(..n).unwrap_or(text)
+}
+
+/// Seconds since the Unix epoch as a UTC date and time to the minute.
 fn utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64 + 719_468;
-    let era = days.div_euclid(146_097);
-    let doe = days.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (year, month, day) = crate::moment::civil(secs);
     let minutes = secs % 86_400 / 60;
     format!(
         "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
@@ -735,6 +947,7 @@ mod tests {
             corrected_by: None,
             tls_keys: vec!["aa".into()],
             model_keys: Vec::new(),
+            instances: Vec::new(),
             open: vec![
                 check("route", "forwarding_observable", "not visible"),
                 check(
@@ -768,10 +981,17 @@ mod tests {
                 Seen::NotReviewed {
                     role: "gateway".into(),
                     instance_id: "9a8b7c6d5e4f".into(),
+                    admitted: true,
+                },
+                Seen::NotReviewed {
+                    role: "machine".into(),
+                    instance_id: "1b2c3d4e5f60".into(),
+                    admitted: false,
                 },
             ],
             reached: Vec::new(),
             changed_instances: Vec::new(),
+            logs: None,
         };
         let expected = "\
 model.example  entry 7
@@ -779,9 +999,10 @@ model.example  entry 7
   ▲ changed       gateway fdf4942e    new compose; new workload
       compose hash  53cd435e0000… → e4b83d921111…
       r1            glm.yaml aa (v1) → glm.yaml bb (v2)
-  · not reviewed  gateway 9a8b7c6d    (not in the verdict)
+  ▲ not reviewed  gateway 9a8b7c6d    in no verdict, and the gate admits it
+  · not reviewed  machine 1b2c3d4e    (not in the verdict)
 
-✗ a new review is due: 1 reviewed machine changed since its verdict
+✗ a new review is due: 1 reviewed machine changed since its verdict; 1 machine the gate admits is in no verdict
 ";
         assert_eq!(PLAIN.drift(&[drift]), expected);
     }
@@ -789,7 +1010,7 @@ model.example  entry 7
     #[test]
     fn open_checks_read_as_a_table() {
         let expected = "\
-✓ gate passed  entry 2 · warning · 1 reviewed machine
+✓ gate passed  entry 2 · warning · 1 reviewed TLS key
   2 checks did not pass; each is explained in METHOD.md
 ┌────────┬────────────────────┬───────────────────────┬──────────────────────────┐
 │ status │ machine            │ check                 │ reason                   │
@@ -841,6 +1062,7 @@ model.example  entry 7
             open: (0..open).map(|_| check("route", "nvswitch", "x")).collect(),
             machines: machines(reviewed),
             ended: None,
+            neighbours: Vec::new(),
         }
     }
 
@@ -854,11 +1076,15 @@ model.example  entry 7
             }),
             keys: vec![
                 KeyState {
+                    alg: ALG,
                     kid: "iit2a6pLyZ0vObtpjo4bYro9GsmIrXR-U1MbDS5j5eY".into(),
+                    added_by: None,
                     retired_by: None,
                 },
                 KeyState {
+                    alg: ALG,
                     kid: "MQLw81quH7bKRZPW_GNiuWIylUf8IkQv9n38iWNv8DA".into(),
+                    added_by: None,
                     retired_by: None,
                 },
             ],
@@ -911,6 +1137,25 @@ model.example  entry 7
     }
 
     #[test]
+    fn verify_names_the_services_beside_a_route() {
+        let mut summary = saved_feed();
+        summary.current[0].neighbours = vec![crate::feed::Neighbour {
+            machine: "candidate/a8a25faa0a/cccccccccccccccc/z-ai/glm-5.3-flash".into(),
+            service: "sidecar".into(),
+            check: "quote_access".into(),
+            status: Status::Warn,
+        }];
+        let out = PLAIN.verified(&summary, NOW);
+        assert!(
+            out.contains(
+                "(in 2 d 18 h)\n      ▲ warn  sidecar runs beside it on candidate a8a25faa, \
+                 named by quote_access\n  glm-5-3-flash"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn verify_names_an_announced_or_unknown_method() {
         let mut summary = saved_feed();
         summary.method_next = Some(MethodNext {
@@ -925,16 +1170,21 @@ model.example  entry 7
             ),
             "{out}"
         );
-        summary.method = 2;
+        let unknown = crate::feed::METHOD + 1;
+        summary.method = unknown;
         summary.method_next = None;
-        summary.current[0].method = 2;
+        summary.current[0].method = unknown;
         let out = PLAIN.verified(&summary, NOW);
         assert!(
-            out.contains("✗ method 2 applies, which this build does not know"),
+            out.contains(&format!(
+                "✗ method {unknown} applies, which this build does not know"
+            )),
             "{out}"
         );
         assert!(
-            out.contains("(in 2 d 18 h) · method 2, unknown to this build"),
+            out.contains(&format!(
+                "(in 2 d 18 h) · method {unknown}, unknown to this build"
+            )),
             "{out}"
         );
     }
@@ -944,6 +1194,7 @@ model.example  entry 7
             code_hash: "code".into(),
             keys,
             kids: vec!["kid".into()],
+            checkpoint: None,
             head: Some(mirror::Head {
                 seq: head,
                 sha256: "head".into(),
@@ -960,6 +1211,7 @@ model.example  entry 7
             agree: agreed,
             locked: agreed,
             same_keys: agreed,
+            same_checkpoint: None,
             ok: standing == Some(Standing::InSync),
             standing,
         }
@@ -1076,6 +1328,26 @@ sealed-review-feed.testnet  block 123
     }
 
     #[test]
+    fn an_instance_s_own_key_is_named_with_the_instance() {
+        assert_eq!(
+            PLAIN.served("aa", Some("bb"), Some("19aea1693533c0de")),
+            "✓ answered on the connection with TLS key aa\n\
+             ✓ end-to-end encrypted to instance 19aea169's own key bb\n  \
+             wherever the gateway forwarded it, only instance 19aea169 can read this request or sign its answer, \
+             so forwarding_observable does not apply to it\n"
+        );
+        let signer: anyhow::Result<Signer> = Ok(Signer::Model("b".repeat(64)));
+        assert_eq!(
+            PLAIN.signed(&signer, Some("19aea1693533c0de")),
+            format!("✓ signed by instance 19aea169's own key {}", "b".repeat(16))
+        );
+        assert_eq!(
+            PLAIN.signed(&signer, None),
+            format!("✓ signed by model key {}", "b".repeat(16))
+        );
+    }
+
+    #[test]
     fn colour_marks_the_tier_and_each_check() {
         let out = COLOR.passed(&warning());
         assert!(out.contains("\x1b[1;38;5;220mwarning\x1b[0m"), "{out}");
@@ -1085,9 +1357,9 @@ sealed-review-feed.testnet  block 123
         );
         assert!(!PLAIN.passed(&warning()).contains('\x1b'));
         assert_eq!(
-            PLAIN.served("aa", Some("bb")),
+            PLAIN.served("aa", Some("bb"), None),
             "✓ answered on the connection with TLS key aa\n\
-             ✓ end-to-end encrypted to model key bb\n"
+             ✓ end-to-end encrypted to the shared model key bb\n"
         );
         assert_eq!(PLAIN.opening("m").chars().count(), 82);
     }

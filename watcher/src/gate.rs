@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::feed::{Current, Feed, HeadRef, Keys, METHOD, OpenCheck};
 use crate::fetch::{USER_AGENT, capped, spki_sha256};
+use crate::instance::{self, Machine};
 use crate::mirror::{self, State};
 use crate::verdict::Tier;
 
@@ -49,6 +50,10 @@ pub struct Pass {
     /// The verdict's checks that did not pass, with their reasons.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub open: Vec<OpenCheck>,
+    /// For a gateway route, the reviewed candidates whose own status the policy accepts, which
+    /// NEAR's ephemeral mode lets a request be encrypted to one at a time.
+    #[serde(skip)]
+    pub instances: Vec<Machine>,
 }
 
 /// A short name for a check's scope: `route`, or the machine's role and instance.
@@ -140,11 +145,27 @@ pub fn decide(
     if current.tls_keys.is_empty() {
         reasons.push(format!("verdict {} reviewed no machine", current.seq));
     }
-    let model_keys: Vec<String> = current
+    let accepted: Vec<_> = current
         .model_keys
         .iter()
         .filter(|k| policy.passes(k.status))
-        .map(|k| k.key.clone())
+        .collect();
+    let model_keys: Vec<String> = accepted.iter().map(|k| k.key.clone()).collect();
+    let ids: HashSet<&str> = accepted
+        .iter()
+        .filter_map(|k| k.instance_id.as_deref())
+        .collect();
+    let instances = current
+        .machines
+        .iter()
+        .filter(|m| m.scope.starts_with("candidate/"))
+        .filter_map(|m| {
+            let id = m.instance_id.as_deref().filter(|id| ids.contains(id))?;
+            Some(Machine {
+                instance_id: id.to_owned(),
+                boot: m.boot.clone(),
+            })
+        })
         .collect();
     let lenient = Policy {
         accept_warning: true,
@@ -168,6 +189,7 @@ pub fn decide(
         tls_keys: current.tls_keys.clone(),
         model_keys,
         open: current.open.clone(),
+        instances,
     })
 }
 
@@ -190,7 +212,7 @@ pub async fn gate(
     rpcs: &[String],
 ) -> Result<Admission> {
     let kids = keys.kids();
-    let observed = mirror::observe(contract, rpcs).await?;
+    let observed = mirror::observe(contract, keys.checkpoint().is_some(), rpcs).await?;
     let Some((state, entries)) = observed.agreed else {
         let errors: Vec<String> = observed
             .providers
@@ -203,6 +225,14 @@ pub async fn gate(
             errors.join("; ")
         );
     };
+    if let Some(c) = keys.checkpoint() {
+        ensure!(
+            mirror::same_checkpoint(&state, Some(c)),
+            "refused: the mirror's checkpoint is not entry {} {}",
+            c.seq,
+            c.sha256
+        );
+    }
     let feed =
         Feed::from_entries(entries, keys).context("refused: the mirror's entries do not verify")?;
     let summary = feed.summary(now);
@@ -550,6 +580,37 @@ fn encoded(value: &str) -> String {
         .collect()
 }
 
+/// Fetches the gateway's keyless answer for `model` in NEAR's ephemeral mode, with `nonce`, only
+/// from a reviewed gateway machine; the mode takes no TLS binding, so the pinned connection stands in.
+pub async fn report(
+    base: &str,
+    roots: Arc<dyn ServerCertVerifier>,
+    tls_keys: &[String],
+    model: &str,
+    nonce: &str,
+) -> Result<String> {
+    let url = format!(
+        "{base}/v1/attestation/report?model={}&signing_algo=ed25519&key_mode={}&nonce={nonce}",
+        encoded(model),
+        instance::MODE
+    );
+    let (client, _) = pinned_client(&roots, tls_keys)?;
+    let response = client
+        .get(&url)
+        .header(ACCEPT, "application/json")
+        .header("x-no-aliasing", "true")
+        .send()
+        .await
+        .context("the attestation request failed")?;
+    let status = response.status();
+    let text = capped(response).await?;
+    ensure!(
+        status.is_success(),
+        "the attestation request answered {status}: {text}"
+    );
+    Ok(text)
+}
+
 /// Fetches the Ed25519 signature NEAR recorded for answer `chat_id`, only from a reviewed
 /// machine; one not yet recorded is asked for again, at most `SIGNATURE_TRIES` times.
 pub async fn signature(
@@ -622,6 +683,7 @@ mod tests {
             code_hash: "code".into(),
             keys,
             kids: mirror::sorted(vec![kid.into(), "other".into()]),
+            checkpoint: None,
             head: Some(mirror::Head {
                 seq,
                 sha256: "head".into(),
@@ -650,6 +712,7 @@ mod tests {
             open: Vec::new(),
             machines: Vec::new(),
             ended: None,
+            neighbours: Vec::new(),
         }
     }
 
@@ -660,6 +723,7 @@ mod tests {
                 .map(|status| ModelKey {
                     key: "cc".into(),
                     status,
+                    instance_id: None,
                 })
                 .into_iter()
                 .collect(),
@@ -699,6 +763,50 @@ mod tests {
         assert!(decide(&route(Some(Tier::None))).is_err());
         let pass = decide(&route(Some(Tier::Warning))).unwrap();
         assert_eq!(pass.model_keys, ["cc"]);
+    }
+
+    #[test]
+    fn only_accepted_candidates_are_offered_for_their_own_keys() {
+        let reviewed = |scope: &str, id: &str| crate::feed::Reviewed {
+            scope: scope.into(),
+            instance_id: Some(id.into()),
+            workload: None,
+            boot: crate::feed::Boot {
+                mrtd: Some(id.repeat(2)),
+                ..crate::feed::Boot::default()
+            },
+            tls_key: None,
+        };
+        let key = |id: &str, status| ModelKey {
+            key: id.repeat(32),
+            status,
+            instance_id: Some(id.into()),
+        };
+        let current = Current {
+            model_keys: vec![key("a1", Tier::Warning), key("b2", Tier::None)],
+            machines: vec![
+                reviewed("gateway/g1/aa", "a1"),
+                reviewed("candidate/a1/cc", "a1"),
+                reviewed("candidate/b2/dd", "b2"),
+                reviewed("candidate/c3/ee", "c3"),
+            ],
+            ..route(None)
+        };
+        let pass = decide(
+            &state(0, "kid", 2),
+            &kids(),
+            Some(&head(2)),
+            Some(&current),
+            LENIENT,
+        )
+        .unwrap();
+        assert_eq!(
+            pass.instances,
+            [Machine {
+                instance_id: "a1".into(),
+                boot: current.machines[1].boot.clone(),
+            }]
+        );
     }
 
     #[test]

@@ -43,11 +43,16 @@ impl Images {
 
 /// `$XDG_CACHE_HOME/sealed-review/images`, else `~/.cache/sealed-review/images`.
 pub fn default_cache() -> Result<PathBuf> {
+    cache("images")
+}
+
+/// `$XDG_CACHE_HOME/sealed-review/<name>`, else `~/.cache/sealed-review/<name>`.
+pub fn cache(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("neither XDG_CACHE_HOME nor HOME is set")?;
-    Ok(base.join("sealed-review").join("images"))
+    Ok(base.join("sealed-review").join(name))
 }
 
 fn cached(root: &Path, os_image_hash: &[u8]) -> PathBuf {
@@ -108,15 +113,20 @@ pub async fn fetch(image: &str, os_image_hash: &[u8], root: &Path) -> Result<Pat
     Ok(dir)
 }
 
-/// Streams the archive into the extractor; stops as soon as every kept file is written.
-async fn download(url: &str, out: &Path) -> Result<()> {
-    let client = reqwest::Client::builder()
+/// A client for GitHub release downloads: HTTPS only, redirects only within `HOSTS`.
+pub fn client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
         .https_only(true)
         .redirect(Policy::custom(redirect))
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(60))
         .user_agent(USER_AGENT)
-        .build()?;
+        .build()?)
+}
+
+/// Streams the archive into the extractor; stops as soon as every kept file is written.
+async fn download(url: &str, out: &Path) -> Result<()> {
+    let client = client()?;
     let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(32);
     let target = out.to_path_buf();
     let extractor = tokio::task::spawn_blocking(move || extract(Channel::new(rx), &target));

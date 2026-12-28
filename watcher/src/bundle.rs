@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::report::Report;
+use crate::{deploy, provenance};
 
 /// A machine's evidence enters a verdict for this long after it was fetched.
 pub const MAX_AGE_SECS: u64 = 24 * 60 * 60;
@@ -42,6 +43,12 @@ pub struct Bundle {
     /// NEAR's endpoint registry as received during the sweep; absent if it could not be fetched.
     #[serde(default)]
     pub registry: Option<String>,
+    /// The deployment files the launcher log leaves running, as fetched at their logged commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deployments: Vec<deploy::File>,
+    /// GitHub's answers on the build attestations of its provider images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<provenance::Lookup>,
 }
 
 /// NRAS's answer to the report's GPU evidence, with the JWKS entries that sign it.
@@ -301,6 +308,8 @@ pub fn sample(instance_id: &str, peer_spki_sha256: &str, fetched_at: u64) -> Bun
         collateral: Vec::new(),
         gpu: None,
         registry: None,
+        deployments: Vec::new(),
+        provenance: Vec::new(),
     }
 }
 

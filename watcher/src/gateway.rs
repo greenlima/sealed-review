@@ -9,18 +9,14 @@ use serde_json::value::RawValue;
 use crate::bundle::{self, Collateral, Gpu, MAX_AGE_SECS};
 use crate::compose;
 use crate::drift::Change;
-use crate::fetch;
 use crate::image::Images;
 use crate::report::Report;
 use crate::review::{self, Role};
 use crate::verdict::{self, Check, Status, Tier};
+use crate::{deploy, fetch, history, provenance};
 
 /// NEAR's gateway, which NEAR recommends to its users over the direct model hosts.
 pub const HOST: &str = "cloud-api.near.ai";
-
-/// The model the watcher reviews by default, and its feed name through the gateway: `<HOST>/<MODEL>`.
-pub const MODEL: &str = "z-ai/glm-5.3-flash";
-pub const ROUTE: &str = "cloud-api.near.ai/z-ai/glm-5.3-flash";
 
 /// A candidate passes `listed_repeatedly` only when answers at least this far apart, all within
 /// 24 hours, list it with the same review.
@@ -44,6 +40,9 @@ pub struct Bundle {
     pub collateral: Vec<Collateral>,
     /// For each entry of the answer's `model_attestations`, in order.
     pub candidates: Vec<Evidence>,
+    /// GitHub's answers on the build attestations of the gateway machine's images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<provenance::Lookup>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -51,6 +50,11 @@ pub struct Evidence {
     pub collateral: Vec<Collateral>,
     #[serde(default)]
     pub gpu: Option<Gpu>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deployments: Vec<deploy::File>,
+    /// GitHub's answers on the build attestations of its provider images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<provenance::Lookup>,
 }
 
 #[derive(Deserialize)]
@@ -67,7 +71,16 @@ impl<'a> Answer<'a> {
     }
 }
 
-fn url(model: &str, nonce: &str) -> Result<String> {
+/// The candidates' reports of a gateway answer, in order, as received.
+pub fn candidates(answer: &str) -> Result<Vec<&str>> {
+    Ok(Answer::parse(answer)?
+        .model_attestations
+        .into_iter()
+        .map(RawValue::get)
+        .collect())
+}
+
+pub fn url(model: &str, nonce: &str) -> Result<String> {
     ensure!(
         !model.is_empty()
             && model
@@ -80,7 +93,7 @@ fn url(model: &str, nonce: &str) -> Result<String> {
     ))
 }
 
-fn answer_request(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+pub fn answer_request(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
     client
         .get(url)
         .header(ACCEPT, "application/json")
@@ -88,8 +101,9 @@ fn answer_request(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilde
 }
 
 /// Fetches the gateway's answer for `model` with our nonce, without an API key, then the collateral
-/// for every quote in it and NRAS's verdict on each candidate's GPU evidence.
-pub async fn fetch(model: &str) -> Result<Bundle> {
+/// for every quote in it, NRAS's verdict on each candidate's GPU evidence and GitHub's answers on
+/// each machine's images not in `asked`.
+pub async fn fetch(model: &str, attested: &mut provenance::Asked) -> Result<Bundle> {
     let client = fetch::client()?;
     let nonce = fetch::new_nonce()?;
     let url = url(model, &nonce)?;
@@ -97,12 +111,23 @@ pub async fn fetch(model: &str) -> Result<Bundle> {
     let (report, peer_spki_sha256) = fetch::body_and_peer(response).await?;
     let fetched_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let answer = Answer::parse(&report)?;
-    let (collateral, _) =
-        fetch::evidence(&client, &Report::parse(answer.gateway_attestation.get())?).await?;
+    let gateway = Report::parse(answer.gateway_attestation.get())?;
+    let (collateral, _) = fetch::evidence(&client, &gateway).await?;
+    let provenance = provenance::ask(&client, &gateway, &[], attested).await;
     let mut candidates = Vec::with_capacity(answer.model_attestations.len());
+    let mut asked = deploy::Asked::default();
     for raw in &answer.model_attestations {
-        let (collateral, gpu) = fetch::evidence(&client, &Report::parse(raw.get())?).await?;
-        candidates.push(Evidence { collateral, gpu });
+        let report = Report::parse(raw.get())?;
+        let (collateral, gpu) = fetch::evidence(&client, &report).await?;
+        let files = deploy::fetch(&client, &report).await;
+        let deployments = deploy::confirm(&client, &report, files, &mut asked).await;
+        let provenance = provenance::ask(&client, &report, &deployments, attested).await;
+        candidates.push(Evidence {
+            collateral,
+            gpu,
+            deployments,
+            provenance,
+        });
     }
     Ok(Bundle {
         host: HOST.to_owned(),
@@ -113,6 +138,7 @@ pub async fn fetch(model: &str) -> Result<Bundle> {
         report,
         collateral,
         candidates,
+        provenance,
     })
 }
 
@@ -155,6 +181,13 @@ impl Bundle {
             .collect()
     }
 
+    /// Every answer GitHub gave on the images of this answer's machines.
+    pub fn lookups(&self) -> impl Iterator<Item = &provenance::Lookup> {
+        self.provenance
+            .iter()
+            .chain(self.candidates.iter().flat_map(|c| &c.provenance))
+    }
+
     /// The compose the gateway machine measured.
     pub fn compose(&self) -> Result<String> {
         let answer = Answer::parse(&self.report)?;
@@ -165,7 +198,7 @@ impl Bundle {
     }
 
     /// The gateway machine and each candidate as a machine bundle, with this answer's nonce and time.
-    fn machines(self) -> Result<(bundle::Bundle, Vec<bundle::Bundle>)> {
+    pub fn machines(self) -> Result<(bundle::Bundle, Vec<bundle::Bundle>)> {
         let answer = Answer::parse(&self.report)?;
         ensure!(
             answer.model_attestations.len() == self.candidates.len(),
@@ -173,7 +206,7 @@ impl Bundle {
             answer.model_attestations.len(),
             self.candidates.len()
         );
-        let part = |raw: &RawValue, collateral, gpu| bundle::Bundle {
+        let part = |raw: &RawValue, collateral, gpu, deployments, provenance| bundle::Bundle {
             host: self.host.clone(),
             fetched_at: self.fetched_at,
             nonce: self.nonce.clone(),
@@ -182,15 +215,23 @@ impl Bundle {
             collateral,
             gpu,
             registry: None,
+            deployments,
+            provenance,
         };
         let candidates = answer
             .model_attestations
             .iter()
             .zip(self.candidates)
-            .map(|(raw, e)| part(raw, e.collateral, e.gpu))
+            .map(|(raw, e)| part(raw, e.collateral, e.gpu, e.deployments, e.provenance))
             .collect();
         Ok((
-            part(answer.gateway_attestation, self.collateral, None),
+            part(
+                answer.gateway_attestation,
+                self.collateral,
+                None,
+                Vec::new(),
+                self.provenance,
+            ),
             candidates,
         ))
     }
@@ -344,10 +385,12 @@ fn listed_repeatedly(candidate: &review::Review, at: u64, earlier: &[Earlier]) -
     } else {
         Status::Warn
     };
-    let mut detail = match answers {
-        1 => "listed only by this answer within 24 hours".to_owned(),
-        n => format!(
-            "listed with the same review by {n} answers over {} within 24 hours",
+    let total = earlier.len() + 1;
+    let mut detail = match (answers, total) {
+        (1, 1) => "listed only by this answer within 24 hours".to_owned(),
+        (1, m) => format!("listed only by this answer, of {m} within 24 hours"),
+        (n, m) => format!(
+            "listed with the same review by {n} of {m} answers over {} within 24 hours",
             hours(span)
         ),
     };
@@ -396,7 +439,7 @@ pub struct Review {
     pub candidates: Vec<review::Review>,
 }
 
-fn route_checks(listings: usize, machines: usize) -> Vec<Check> {
+fn route_checks(listings: usize, machines: usize, disagreeing: &[String]) -> Vec<Check> {
     let present = match listings {
         0 => Check::new(
             12,
@@ -410,15 +453,27 @@ fn route_checks(listings: usize, machines: usize) -> Vec<Check> {
             Status::Pass,
             format!("{n} candidate machine(s)"),
         ),
-        n => Check::new(
-            12,
-            "candidates",
-            Status::Pass,
-            format!(
-                "{n} candidate listings of {machines} machine(s): the gateway lists a machine once \
-                 for each context group it serves, and each repeat gave the same review"
-            ),
-        ),
+        n => {
+            let (status, repeats) = if disagreeing.is_empty() {
+                (Status::Pass, "each repeat gave the same results".to_owned())
+            } else {
+                let ids: Vec<&str> = disagreeing.iter().map(|id| short(id)).collect();
+                let note = format!(
+                    "the listings of {} gave different results, of which each check keeps the worst",
+                    ids.join(", ")
+                );
+                (Status::Warn, note)
+            };
+            Check::new(
+                12,
+                "candidates",
+                status,
+                format!(
+                    "{n} candidate listings of {machines} machine(s): the gateway lists a machine \
+                     once for each context group it serves, and {repeats}"
+                ),
+            )
+        }
     };
     vec![
         present,
@@ -430,6 +485,102 @@ fn route_checks(listings: usize, machines: usize) -> Vec<Check> {
              are not an inventory of those machines",
         ),
     ]
+}
+
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+fn failing(review: &review::Review) -> Vec<&'static str> {
+    review
+        .checks
+        .iter()
+        .filter(|c| c.status == Status::Fail)
+        .map(|c| c.id)
+        .collect()
+}
+
+/// What sets `replica` apart from the reviewed gateway: its compose, OS image, TLS key or a check.
+fn differences(reviewed: &review::Review, replica: &review::Review) -> Vec<String> {
+    let (a, b) = (&reviewed.facts, &replica.facts);
+    let mut out = Vec::new();
+    if a.compose_hash != b.compose_hash {
+        out.push(format!("compose {}", short(&b.compose_hash)));
+    }
+    if a.os_image_hash != b.os_image_hash {
+        out.push(format!("OS image {}", short(&b.os_image_hash)));
+    }
+    if a.tls_key != b.tls_key {
+        out.push("TLS key".to_owned());
+    }
+    let (ours, theirs) = (outcome(reviewed), outcome(replica));
+    let mut checks: Vec<&str> = ours
+        .iter()
+        .filter(|o| !theirs.contains(o))
+        .chain(theirs.iter().filter(|t| !ours.contains(t)))
+        .map(|(id, _)| *id)
+        .collect();
+    checks.dedup();
+    if !checks.is_empty() {
+        out.push(format!("checks {}", checks.join(", ")));
+    }
+    out
+}
+
+/// Every gateway machine among the answers of the last 24 hours, each reviewed as the newest is:
+/// passes when all give its review, warns when one differs, fails when one fails on its own.
+fn replicas_check(reviewed: &review::Review, earlier: &[review::Review]) -> Check {
+    let mut seen = vec![(reviewed.facts.instance_id.as_str(), 1)];
+    let (mut status, mut notes) = (Status::Pass, Vec::<String>::new());
+    for replica in earlier.iter().rev() {
+        let id = replica.facts.instance_id.as_str();
+        match seen.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, answers)) => *answers += 1,
+            None => seen.push((id, 1)),
+        }
+        let (fails, differs) = (failing(replica), differences(reviewed, replica));
+        let note = if !fails.is_empty() {
+            status = Status::Fail;
+            format!("{} fails {}", short(id), fails.join(", "))
+        } else if !differs.is_empty() {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            format!("{} differs: {}", short(id), differs.join(", "))
+        } else {
+            continue;
+        };
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    let total = earlier.len() + 1;
+    let names = seen
+        .iter()
+        .map(|(i, answers)| format!("{} ({answers} of {total})", short(i)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut detail = match seen.len() {
+        1 => format!("1 gateway machine gave the {total} answer(s) within 24 hours: {names}"),
+        n => format!(
+            "{n} gateway machines gave the {total} answers within 24 hours, each reviewed: {names}"
+        ),
+    };
+    match (notes.is_empty(), earlier.is_empty()) {
+        (true, true) => {}
+        (true, false) => detail.push_str("; all give the reviewed gateway's review"),
+        (false, _) => {
+            detail.push_str("; ");
+            detail.push_str(&notes.join("; "));
+        }
+    }
+    Check::new(12, "gateway_replicas", status, detail)
+}
+
+/// The reviewed gateway's tier, lowered by a replica that fails on its own, not by one that only differs.
+fn replicas_tier(reviewed: &review::Review, earlier: &[review::Review]) -> Tier {
+    let failed = earlier.iter().filter(|r| !failing(r).is_empty());
+    Tier::worst(std::iter::once(reviewed.tier).chain(failed.map(|r| r.tier)))
 }
 
 /// The worst of the gateway's and the candidates' tiers, never above `warning`, and no
@@ -449,32 +600,38 @@ fn route_tier(gateway: Tier, candidates: &[Tier]) -> Tier {
 
 /// The gateway machine and each candidate of one answer; the candidates are reviewed without
 /// `listed_repeatedly`, which needs the other answers.
-fn candidates_of(answer: Bundle, images: &Images) -> Result<(bundle::Bundle, Vec<review::Review>)> {
+type Reviewed = (bundle::Bundle, review::Review);
+
+fn candidates_of(answer: Bundle, images: &Images) -> Result<(bundle::Bundle, Vec<Reviewed>)> {
     let model = answer.model.clone();
     let (gateway, candidates) = answer.machines()?;
     let candidates = candidates
-        .iter()
+        .into_iter()
         .map(|c| {
             let extra = vec![model_requested(&Report::parse(&c.report)?, &model)];
-            review::machine(c, images, Role::Candidate, extra)
+            let review = review::machine(&c, images, Role::Candidate, extra)?;
+            Ok((c, review))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((gateway, candidates))
 }
 
-fn with_listing(mut candidate: review::Review, at: u64, earlier: &[Earlier]) -> review::Review {
-    candidate
-        .checks
-        .push(listed_repeatedly(&candidate, at, earlier));
+fn with(mut candidate: review::Review, check: Check) -> review::Review {
+    candidate.checks.push(check);
     candidate.checks.sort_by_key(|c| c.link);
     candidate.tier = verdict::tier(&candidate.checks, &verdict::CANDIDATE);
     candidate
 }
 
 /// Reviews the newest of `answers` (one model's gateway answers) and counts, for each of its
-/// candidates, the earlier answers within 24 hours that list it with the same review.
-/// Deterministic: the same answers give the same review.
-pub fn review(mut answers: Vec<Bundle>, images: &Images) -> Result<Review> {
+/// candidates, the earlier answers within 24 hours that list it with the same review. With
+/// `previous`, each candidate's launcher log is also compared with the current entry's.
+/// Deterministic: the same answers and previous logs give the same review.
+pub fn review(
+    mut answers: Vec<Bundle>,
+    images: &Images,
+    previous: Option<&history::Previous>,
+) -> Result<Review> {
     answers.sort_by_key(|a| a.fetched_at);
     let latest = answers.pop().context("no gateway answer to review")?;
     let (host, model, fetched_at) = (latest.host.clone(), latest.model.clone(), latest.fetched_at);
@@ -490,24 +647,38 @@ pub fn review(mut answers: Vec<Bundle>, images: &Images) -> Result<Review> {
                 a.host
             );
             let at = a.fetched_at;
-            let (_, candidates) = candidates_of(a, images)?;
-            Ok(Earlier {
-                fetched_at: at,
-                listings: candidates
-                    .iter()
-                    .map(|c| (identity(c), outcome(c)))
-                    .collect(),
-            })
+            let (gateway, candidates) = candidates_of(a, images)?;
+            let gateway = review::machine(&gateway, images, Role::Gateway, Vec::new())?;
+            let listings = candidates
+                .iter()
+                .map(|(_, c)| (identity(c), outcome(c)))
+                .collect();
+            Ok((
+                Earlier {
+                    fetched_at: at,
+                    listings,
+                },
+                gateway,
+            ))
         })
         .collect::<Result<Vec<_>>>()?;
+    let (earlier, replicas): (Vec<Earlier>, Vec<review::Review>) = earlier.into_iter().unzip();
     let (gateway, candidates) = candidates_of(latest, images)?;
     let gateway = review::machine(&gateway, images, Role::Gateway, Vec::new())?;
+    let gateway_tier = replicas_tier(&gateway, &replicas);
     let candidates: Vec<review::Review> = candidates
         .into_iter()
-        .map(|c| with_listing(c, fetched_at, &earlier))
+        .map(|(bundle, c)| {
+            let listing = listed_repeatedly(&c, fetched_at, &earlier);
+            let listed = with(c, listing);
+            match previous {
+                Some(p) => with(listed, history::check(&history::of_bundle(p, &bundle))),
+                None => listed,
+            }
+        })
         .collect();
     let listings = candidates.len();
-    let candidates = distinct(candidates)?;
+    let (candidates, disagreeing) = distinct(candidates)?;
     let tiers: Vec<Tier> = candidates.iter().map(|c| c.tier).collect();
     Ok(Review {
         watcher: concat!("sealed-review-watcher/", env!("CARGO_PKG_VERSION")),
@@ -516,34 +687,106 @@ pub fn review(mut answers: Vec<Bundle>, images: &Images) -> Result<Review> {
         fetched_at,
         nonce,
         peer_spki_sha256,
-        tier: route_tier(gateway.tier, &tiers),
-        route: route_checks(listings, candidates.len()),
+        tier: route_tier(gateway_tier, &tiers),
+        route: route_checks(listings, candidates.len(), &disagreeing)
+            .into_iter()
+            .chain(std::iter::once(replicas_check(&gateway, &replicas)))
+            .collect(),
         earlier: earlier.iter().map(|e| e.fetched_at).collect(),
         gateway,
         candidates,
     })
 }
 
-/// One review per machine, in the answer's order. The gateway lists a machine once for each context
-/// group it serves; a repeat is dropped only when its review is the same in every field.
-pub(crate) fn distinct(listed: Vec<review::Review>) -> Result<Vec<review::Review>> {
-    let mut kept: Vec<(serde_json::Value, review::Review)> = Vec::with_capacity(listed.len());
+/// One review per machine, in the answer's order, and the machines whose listings disagree. The
+/// gateway lists a machine once for each context group it serves. Its listings must agree on every
+/// fact, the signed measurements and the keys among them; where only their checks differ, each
+/// check keeps its worst result.
+pub(crate) fn distinct(listed: Vec<review::Review>) -> Result<(Vec<review::Review>, Vec<String>)> {
+    let mut machines: Vec<Vec<review::Review>> = Vec::with_capacity(listed.len());
     for candidate in listed {
-        let value = serde_json::to_value(&candidate)?;
-        let first = kept.iter().find(|(_, k)| {
-            k.facts.instance_id == candidate.facts.instance_id
-                && k.facts.tls_key == candidate.facts.tls_key
+        let same = machines.iter_mut().find(|m| {
+            m[0].facts.instance_id == candidate.facts.instance_id
+                && m[0].facts.tls_key == candidate.facts.tls_key
         });
-        match first {
-            None => kept.push((value, candidate)),
-            Some((first, _)) => ensure!(
-                *first == value,
-                "machine {} is listed more than once with different reviews",
-                candidate.facts.instance_id
-            ),
+        match same {
+            None => machines.push(vec![candidate]),
+            Some(listings) => listings.push(candidate),
         }
     }
-    Ok(kept.into_iter().map(|(_, review)| review).collect())
+    let mut disagreeing = Vec::new();
+    let kept = machines
+        .into_iter()
+        .map(|listings| {
+            let (review, agree) = merged(listings)?;
+            if !agree {
+                disagreeing.push(review.facts.instance_id.clone());
+            }
+            Ok(review)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((kept, disagreeing))
+}
+
+/// The review without its results: what every listing of one machine must have in common.
+fn common(review: &review::Review) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(review)?;
+    let fields = value.as_object_mut().context("a review is an object")?;
+    fields.remove("checks");
+    fields.remove("tier");
+    fields.insert(
+        "ran".into(),
+        review
+            .checks
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    Ok(value)
+}
+
+/// One machine's listings as one review, and whether every check gave them the same status.
+fn merged(mut listings: Vec<review::Review>) -> Result<(review::Review, bool)> {
+    let mut kept = listings.remove(0);
+    let expected = common(&kept)?;
+    for listing in &listings {
+        ensure!(
+            common(listing)? == expected,
+            "machine {} is listed more than once with different facts",
+            kept.facts.instance_id
+        );
+    }
+    let mut agree = true;
+    for (i, check) in kept.checks.iter_mut().enumerate() {
+        let mut results: Vec<Check> = vec![check.clone()];
+        for listing in &listings {
+            let other = &listing.checks[i];
+            let known = results.iter().any(|r| {
+                (r.status, &r.detail, &r.services) == (other.status, &other.detail, &other.services)
+            });
+            if !known {
+                results.push(other.clone());
+            }
+        }
+        if results.len() == 1 {
+            continue;
+        }
+        agree &= results.iter().all(|r| r.status == results[0].status);
+        results.sort_by_key(|r| std::cmp::Reverse(r.status.rank()));
+        *check = results.remove(0);
+        for other in results {
+            check.detail.push_str(&format!(
+                "; another listing of this machine in the same answer: {}, {}",
+                other.status.name(),
+                other.detail
+            ));
+        }
+    }
+    if !agree {
+        kept.tier = verdict::tier(&kept.checks, &verdict::CANDIDATE);
+    }
+    Ok((kept, agree))
 }
 
 #[cfg(test)]
@@ -551,6 +794,9 @@ mod tests {
     use std::slice;
 
     use super::*;
+
+    const MODEL: &str = "vendor/model-1";
+    const ROUTE: &str = "cloud-api.near.ai/vendor/model-1";
 
     fn report(model: Option<&str>, fingerprint: Option<&str>) -> Report {
         let mut value = serde_json::json!({
@@ -584,10 +830,18 @@ mod tests {
 
     #[test]
     fn repeated_listings_are_named_on_the_route() {
-        let detail = |listings, machines| route_checks(listings, machines).remove(0).detail;
+        let detail = |listings, machines| route_checks(listings, machines, &[]).remove(0).detail;
         assert_eq!(detail(3, 3), "3 candidate machine(s)");
         assert!(detail(4, 3).starts_with("4 candidate listings of 3 machine(s): "));
-        assert_eq!(route_checks(0, 0)[0].status, Status::Unknown);
+        assert_eq!(route_checks(0, 0, &[])[0].status, Status::Unknown);
+        assert_eq!(route_checks(4, 3, &[])[0].status, Status::Pass);
+        let named = route_checks(4, 3, &["19aea1693533".to_owned()]).remove(0);
+        assert_eq!(named.status, Status::Warn);
+        assert!(
+            named.detail.contains("the listings of 19aea169 gave"),
+            "{}",
+            named.detail
+        );
     }
 
     const AT: u64 = 1_800_000_000;
@@ -617,7 +871,7 @@ mod tests {
         assert_eq!(check.status, Status::Pass);
         assert_eq!(
             check.detail,
-            "listed with the same review by 2 answers over 3.0 h within 24 hours"
+            "listed with the same review by 2 of 2 answers over 3.0 h within 24 hours"
         );
     }
 
@@ -630,7 +884,12 @@ mod tests {
             &[earlier(3 * 3600, &[listing("model-2", "dd")])],
         );
         assert_eq!(once.status, Status::Warn);
-        assert_eq!(once.detail, "listed only by this answer within 24 hours");
+        assert_eq!(
+            once.detail,
+            "listed only by this answer, of 2 within 24 hours"
+        );
+        let alone = listed_repeatedly(&machine, AT, &[]);
+        assert_eq!(alone.detail, "listed only by this answer within 24 hours");
         let brief = listed_repeatedly(&machine, AT, &[earlier(3600, slice::from_ref(&machine))]);
         assert_eq!(brief.status, Status::Warn);
         assert!(
@@ -669,7 +928,8 @@ mod tests {
         let pass = |age| {
             let machine = listing("model-1", "cc");
             let earlier = [earlier(age, slice::from_ref(&machine))];
-            with_listing(machine, AT, &earlier)
+            let listing = listed_repeatedly(&machine, AT, &earlier);
+            with(machine, listing)
         };
         let checks = |r: &review::Review| r.checks.iter().map(|c| c.id).collect::<Vec<_>>();
         let repeated = pass(3 * 3600);
@@ -682,6 +942,81 @@ mod tests {
         );
     }
 
+    fn gateway_machine(instance: &str) -> review::Review {
+        review::sample(instance, Some("0b".repeat(32)), AT)
+    }
+
+    #[test]
+    fn one_gateway_machine_is_named() {
+        let check = replicas_check(&gateway_machine("70b8203c95f2"), &[]);
+        assert_eq!(check.status, Status::Pass);
+        assert_eq!(
+            check.detail,
+            "1 gateway machine gave the 1 answer(s) within 24 hours: 70b8203c (1 of 1)"
+        );
+    }
+
+    #[test]
+    fn replicas_with_the_same_review_pass_and_are_each_named() {
+        let earlier = [
+            gateway_machine("f4f07f9febb0"),
+            gateway_machine("665b98ffa369"),
+            gateway_machine("f4f07f9febb0"),
+        ];
+        let check = replicas_check(&gateway_machine("70b8203c95f2"), &earlier);
+        assert_eq!(check.status, Status::Pass);
+        assert_eq!(
+            check.detail,
+            "3 gateway machines gave the 4 answers within 24 hours, each reviewed: 70b8203c (1 of 4), \
+             f4f07f9f (2 of 4), 665b98ff (1 of 4); all give the reviewed gateway's review"
+        );
+    }
+
+    #[test]
+    fn a_replica_on_another_compose_warns_and_names_what_differs() {
+        let mut other = gateway_machine("f4f07f9febb0");
+        other.facts.compose_hash = "df993ef7".repeat(8);
+        other.checks[0].status = Status::Warn;
+        let check = replicas_check(&gateway_machine("70b8203c95f2"), &[other]);
+        assert_eq!(check.status, Status::Warn);
+        let first = gateway_machine("x").checks[0].id;
+        assert!(
+            check.detail.ends_with(&format!(
+                "f4f07f9f differs: compose df993ef7, checks {first}"
+            )),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn a_replica_failing_on_its_own_fails_and_lowers_the_route() {
+        let failed = || {
+            let mut f = gateway_machine("f4f07f9febb0");
+            f.checks[0].status = Status::Fail;
+            f.tier = Tier::Contraindicated;
+            f
+        };
+        let differing = |tier| {
+            let mut d = gateway_machine("665b98ffa369");
+            d.facts.os_image_hash = "45".repeat(32);
+            d.tier = tier;
+            d
+        };
+        let mut reviewed = gateway_machine("70b8203c95f2");
+        reviewed.tier = Tier::Affirming;
+        assert_eq!(
+            replicas_tier(&reviewed, &[differing(Tier::None)]),
+            Tier::Affirming,
+            "a replica that only differs does not lower the gateway"
+        );
+        let check = replicas_check(&reviewed, &[failed(), differing(Tier::Affirming)]);
+        assert_eq!(check.status, Status::Fail);
+        assert!(check.detail.contains("665b98ff differs: OS image 45454545"));
+        assert!(check.detail.contains("f4f07f9f fails "));
+        assert_eq!(replicas_tier(&reviewed, &[failed()]), Tier::Contraindicated);
+    }
+
     fn answer(model: &str, fetched_at: u64) -> Bundle {
         Bundle {
             host: HOST.into(),
@@ -692,6 +1027,7 @@ mod tests {
             report: "{}".into(),
             collateral: Vec::new(),
             candidates: Vec::new(),
+            provenance: Vec::new(),
         }
     }
 

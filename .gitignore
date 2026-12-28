@@ -11,11 +11,13 @@
 /target/
 /compare/target/
 /mirror/target/
+/mirror2/target/
 
 # Fetched evidence and drafts
 /near/
 /gateway/
 /gateway.json
+/models.json
 /evidence/
 *.draft
 *.sig

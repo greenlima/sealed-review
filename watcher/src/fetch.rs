@@ -13,8 +13,8 @@ use x509_cert::Certificate;
 
 use crate::bundle::{Bundle, Collateral, Gpu, Jwk, Machine, Source, Stream, machine};
 use crate::gpu::signing_kids;
-use crate::registry;
 use crate::report::Report;
+use crate::{deploy, provenance, registry};
 
 const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 pub const USER_AGENT: &str = concat!("sealed-review-watcher/", env!("CARGO_PKG_VERSION"));
@@ -102,19 +102,26 @@ impl Observed {
 }
 
 /// Fetches NEAR's registry once, then reports until `coverage` stops, and completes a bundle for
-/// each machine reached. No connection is reused: a load balancer keeps a kept-alive connection on
-/// one machine.
-pub async fn sweep(host: &str, coverage: &mut Coverage) -> Result<Vec<Bundle>> {
+/// each machine reached, asking GitHub only about images not in `attested`. No connection is
+/// reused: a load balancer keeps a kept-alive connection on one machine.
+pub async fn sweep(
+    host: &str,
+    coverage: &mut Coverage,
+    attested: &mut provenance::Asked,
+) -> Result<Vec<Bundle>> {
     let client = client()?;
     let registry = registry::fetch(&client)
         .await
         .inspect_err(|e| eprintln!("registry: {e:#}; its check will be unknown"))
         .ok();
     let mut bundles = Vec::new();
+    let mut asked = deploy::Asked::default();
     while !coverage.done() {
         let observed = observe(&client, host).await?;
         if coverage.observe(observed.machine()) {
-            bundles.push(complete(&client, host, observed, registry.clone()).await?);
+            let registry = registry.clone();
+            let bundle = complete(&client, host, observed, registry, &mut asked, attested).await?;
+            bundles.push(bundle);
         }
     }
     Ok(bundles)
@@ -147,14 +154,20 @@ async fn observe(client: &reqwest::Client, host: &str) -> Result<Observed> {
     })
 }
 
-/// Adds the collateral for the report's quote from each source and NRAS's verdict on its GPU evidence.
+/// Adds the collateral for the report's quote from each source, NRAS's verdict on its GPU evidence,
+/// the deployment files its launcher log names and GitHub's answers on its images.
 async fn complete(
     client: &reqwest::Client,
     host: &str,
     observed: Observed,
     registry: Option<String>,
+    asked: &mut deploy::Asked,
+    attested: &mut provenance::Asked,
 ) -> Result<Bundle> {
     let (collateral, gpu) = evidence(client, &observed.parsed).await?;
+    let files = deploy::fetch(client, &observed.parsed).await;
+    let deployments = deploy::confirm(client, &observed.parsed, files, asked).await;
+    let provenance = provenance::ask(client, &observed.parsed, &deployments, attested).await;
     Ok(Bundle {
         host: host.to_owned(),
         fetched_at: observed.fetched_at,
@@ -164,6 +177,8 @@ async fn complete(
         collateral,
         gpu,
         registry,
+        deployments,
+        provenance,
     })
 }
 
@@ -222,13 +237,21 @@ pub async fn send_rate_limited(
     request: impl Fn() -> reqwest::RequestBuilder,
     host: &str,
 ) -> Result<reqwest::Response> {
+    Ok(send_waiting(request, host).await?.error_for_status()?)
+}
+
+/// As [`send_rate_limited`], but any other error status is returned with its body for the caller to read.
+pub async fn send_waiting(
+    request: impl Fn() -> reqwest::RequestBuilder,
+    host: &str,
+) -> Result<reqwest::Response> {
     for attempt in 0..=RATE_LIMIT_RETRIES {
         let response = request()
             .send()
             .await
             .with_context(|| format!("{host} unreachable"))?;
         if response.status() != StatusCode::TOO_MANY_REQUESTS {
-            return Ok(response.error_for_status()?);
+            return Ok(response);
         }
         if attempt < RATE_LIMIT_RETRIES {
             tokio::time::sleep(retry_after(response.headers())).await;

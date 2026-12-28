@@ -1,0 +1,9 @@
+{
+  "repositories": {
+    "nearaidev/cloud-api": "nearai/cloud-api",
+    "nearaidev/compose-manager": "nearai/compose-manager",
+    "nearaidev/compose-manager-launcher": "nearai/compose-manager",
+    "nearaidev/compose-manager-otelcol": "nearai/compose-manager",
+    "nearaidev/cvm-ingress": "nearai/cvm-ingress"
+  }
+}

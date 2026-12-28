@@ -1,9 +1,16 @@
 [workspace]
 resolver = "3"
 members = ["watcher"]
-exclude = ["compare", "mirror"]
+exclude = ["compare", "mirror", "mirror2"]
 
 [workspace.package]
 edition = "2024"
 rust-version = "1.92"
 publish = false
+
+# Tests sign with SLH-DSA, slow unoptimized.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

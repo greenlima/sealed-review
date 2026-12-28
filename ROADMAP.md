@@ -6,7 +6,9 @@ What the next releases add, in order. Releases after the next one depend on chan
 they carry no dates; each release lists its changes in [CHANGELOG.md](CHANGELOG.md) when it ships, and every
 feed entry names the release that drafted it.
 
-## 0.4.0: post-quantum feed signatures (before 15 March 2027)
+## Post-quantum feed signatures switched on (before 15 March 2027)
+
+`0.4.0` carries the code; the keys, the checkpoint and the new mirror follow.
 
 - Each entry is also signed with ML-DSA-65, a post-quantum signature, beside its P-256 signature; from a
   checkpoint entry on, the watcher and the gate require one signature of each type on every entry, key
@@ -17,10 +19,12 @@ feed entry names the release that drafted it.
   it runs beside the locked one, both holding the same entries.
 - Earlier releases and the locked mirror read the new entries too, resting on P-256 alone.
 
-## 0.5.0: an enforceable verdict (when NEAR ships per-instance model keys)
+## 0.5.0: an enforceable verdict
 
-- `gate` and `ask` encrypt only to the key of a machine the verdict reviewed, so a machine nobody reviewed
-  cannot read the request, wherever the gateway forwards it; two machines presenting one key warn.
+`0.4.0` began it: `ask` encrypts to one reviewed instance's own key, so a machine nobody reviewed cannot read
+the request, wherever the gateway forwards it.
+
+- Two machines presenting one instance's own key warn.
 - The gate reads the gateway machine's report once per new connection and refuses a boot value or compose
   that differs from the verdict's.
 - Recall: an entry that withdraws a reviewed file or image before the verdicts naming it expire, obeyed by
@@ -30,14 +34,11 @@ feed entry names the release that drafted it.
 
 - Staging images reviewed before they reach production, and each production digest compared with the
   one previewed.
-- `drift` compares each moved service's resolved definition, and reports "restarted, unchanged" apart from
-  "changed".
 
 ## Later, in this order: method version 2
 
-- The deployment files each launcher runs reviewed as checks, with tamper fixtures runnable from the
-  README.
-- Images and weights: every image's provenance checked offline, reproducible rebuilds, other verifiers'
+- Images and weights: every image's provenance checked offline, beyond the NEAR images `0.4.0` covers,
+  reproducible rebuilds, other verifiers'
   reference values compared, known vulnerabilities, and model
   weights pinned and recorded.
 - Key release judged, and answer signatures checked on every route.

@@ -11,6 +11,28 @@ pub enum Status {
     Unknown,
 }
 
+impl Status {
+    /// Higher is worse: an open check ranks below a warning, a failure lowest.
+    pub fn rank(self) -> u8 {
+        match self {
+            Status::Pass => 0,
+            Status::Warn => 1,
+            Status::Unknown => 2,
+            Status::Fail => 3,
+        }
+    }
+
+    /// As it is written in a review.
+    pub fn name(self) -> &'static str {
+        match self {
+            Status::Pass => "pass",
+            Status::Warn => "warn",
+            Status::Unknown => "unknown",
+            Status::Fail => "fail",
+        }
+    }
+}
+
 /// EAR trustworthiness tiers (draft-ietf-rats-ear).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +70,9 @@ pub struct Check {
     pub id: &'static str,
     pub status: Status,
     pub detail: String,
+    /// The running services the finding is about, by their compose names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
 }
 
 impl Check {
@@ -57,7 +82,12 @@ impl Check {
             id,
             status,
             detail: detail.into(),
+            services: Vec::new(),
         }
+    }
+
+    pub fn about(self, services: Vec<String>) -> Self {
+        Self { services, ..self }
     }
 
     pub fn from_bool(link: u8, id: &'static str, ok: bool, detail: impl Into<String>) -> Self {

@@ -145,6 +145,8 @@ pub struct Client {
     secret: [u8; 32],
     model: MontgomeryPoint,
     model_key: String,
+    /// The model key is one instance's own, so the gateway routes to that instance only.
+    ephemeral: bool,
 }
 
 impl Client {
@@ -154,7 +156,16 @@ impl Client {
             secret: random()?,
             model: montgomery(model_key)?,
             model_key: model_key.to_ascii_lowercase(),
+            ephemeral: false,
         })
+    }
+
+    /// For one instance's own key in NEAR's ephemeral mode, which the request then names.
+    pub fn ephemeral(self) -> Self {
+        Self {
+            ephemeral: true,
+            ..self
+        }
     }
 
     fn reply_key(&self) -> [u8; 32] {
@@ -174,13 +185,19 @@ impl Client {
 
     /// The headers NEAR's gateway needs to route a request to a machine holding the model key.
     pub fn headers(&self) -> Vec<(&'static str, String)> {
-        vec![
+        let mode = self
+            .ephemeral
+            .then(|| ("X-Key-Mode", crate::instance::MODE.to_owned()));
+        [
             ("X-Signing-Algo", "ed25519".into()),
             ("X-Client-Pub-Key", self.public_key()),
             ("X-Model-Pub-Key", self.model_key.clone()),
             ("X-Encryption-Version", VERSION.into()),
             ("x-no-aliasing", "true".into()),
         ]
+        .into_iter()
+        .chain(mode)
+        .collect()
     }
 
     /// Seals a chat request, which names its `model` and may set `stream`, into the only outer
@@ -424,6 +441,7 @@ mod tests {
             secret: scalar(&suite["client_private_key_hex"]),
             model: montgomery(suite["model_public_key_hex"].as_str().unwrap()).unwrap(),
             model_key: suite["model_public_key_hex"].as_str().unwrap().into(),
+            ephemeral: false,
         }
     }
 
@@ -567,8 +585,16 @@ mod tests {
         let headers = client.headers();
         assert!(headers.contains(&("X-Encryption-Version", "4".to_string())));
         assert!(headers.contains(&("X-Model-Pub-Key", client.model_key.clone())));
+        assert!(!headers.iter().any(|(name, _)| *name == "X-Key-Mode"));
         let request = json!({ "model": "m", "messages": [], "stream": "yes" });
         assert!(client.seal(&request).is_err());
+    }
+
+    #[test]
+    fn an_instance_s_own_key_is_named_as_ephemeral() {
+        let headers = client().ephemeral().headers();
+        assert!(headers.contains(&("X-Key-Mode", "ephemeral".to_string())));
+        assert!(headers.contains(&("X-Encryption-Version", "4".to_string())));
     }
 
     #[test]

@@ -8,9 +8,13 @@ use crate::bundle::{Bundle, Source, Stream};
 use crate::image::Images;
 use crate::launcher::Workload;
 use crate::ohttp::{self, KeyConfig};
-use crate::report::{Report, SDK_ONLY};
+use crate::profile::{self, Profile};
+use crate::report::Report;
 use crate::verdict::{self, Check, Status, Tier, tier};
-use crate::{attributes, binding, compose, events, gpu, kms, launcher, measure, quote, registry};
+use crate::{
+    attributes, binding, compose, deploy, events, gpu, kms, launcher, measure, provenance, quote,
+    registry,
+};
 
 const QUOTE_DEPENDENT: [(u8, &str); 9] = [
     (3, "td_attributes"),
@@ -60,6 +64,10 @@ pub struct Review {
     pub fetched_at: u64,
     pub tier: Tier,
     pub facts: Facts,
+    /// The models the running deployment files serve and what each starts; kept out of the facts,
+    /// so a feed entry does not carry it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
     pub checks: Vec<Check>,
 }
 
@@ -86,7 +94,12 @@ pub struct Facts {
     pub workload: Option<Workload>,
 }
 
-fn facts(report: &Report, vm: &VmConfig, td: Option<&TDReport10>) -> Facts {
+fn facts(
+    report: &Report,
+    vm: &VmConfig,
+    td: Option<&TDReport10>,
+    workload: Option<Workload>,
+) -> Facts {
     let tcb = &report.info.tcb_info;
     Facts {
         app_id: report.info.app_id.clone(),
@@ -103,12 +116,9 @@ fn facts(report: &Report, vm: &VmConfig, td: Option<&TDReport10>) -> Facts {
         mrtd: td.map(|t| hex::encode(t.mr_td)),
         rtmr: td.map(|t| [t.rt_mr0, t.rt_mr1, t.rt_mr2, t.rt_mr3].map(hex::encode)),
         ohttp: ohttp::key(report),
-        kms: kms::measured(&tcb.event_log),
+        kms: kms::measured(report.events()),
         key_provider_id: kms::pinned(&tcb.app_compose),
-        workload: report
-            .compose_manager_attestation
-            .as_ref()
-            .map(|m| launcher::workload(&m.actions)),
+        workload,
     }
 }
 
@@ -123,9 +133,21 @@ pub fn machine(bundle: &Bundle, images: &Images, role: Role, extra: Vec<Check>) 
     let report =
         Report::parse(&bundle.report).context("report is not a NEAR attestation report")?;
     let vm = report.vm_config()?;
+    let workload = report
+        .compose_manager_attestation
+        .as_ref()
+        .map(|m| launcher::workload(&m.actions));
+    let profile = workload
+        .as_ref()
+        .filter(|_| role.serves_models() && !bundle.deployments.is_empty())
+        .map(|w| profile::derive(w, &bundle.deployments));
 
-    let (mut checks, appraisal) = if report.dstack_attestation {
-        (quote::unappraised(SDK_ONLY), None)
+    let actions = report
+        .compose_manager_attestation
+        .as_ref()
+        .map(|m| m.actions.as_slice());
+    let (mut checks, appraisal) = if report.sdk_only() {
+        (quote::unappraised(&report.unappraised()), None)
     } else {
         let quote = hex::decode(&report.intel_quote).context("intel_quote is not hex")?;
         quote::checks(bundle, &quote)
@@ -140,23 +162,46 @@ pub fn machine(bundle: &Bundle, images: &Images, role: Role, extra: Vec<Check>) 
                 checks.push(binding::tls(&report, &bundle.peer_spki_sha256));
             }
             checks.extend(events::checks(
+                report.events(),
                 &report.info.tcb_info.event_log,
                 td,
                 &report.info.tcb_info.app_compose,
                 &vm.os_image_hash,
+                &events::Ids {
+                    instance_id: &report.info.instance_id,
+                    app_id: &report.info.app_id,
+                },
             ));
             let image_dir = images.dir_for(&vm.os_image_hash);
             checks.extend(measure::checks(image_dir.as_deref(), &vm, td));
+            let (images, unread) = deploy::images(
+                &report.info.tcb_info.app_compose,
+                actions,
+                &bundle.deployments,
+            );
+            checks.push(provenance::check(
+                &images,
+                unread.as_deref(),
+                &bundle.provenance,
+            ));
             if role.serves_models() {
                 let collateral = bundle
                     .collateral(Source::Intel, Stream::Standard)
                     .and_then(|c| c.data.as_ref());
-                checks.push(launcher::check(
+                let bound = launcher::check(
                     report.compose_manager_attestation.as_ref(),
                     td,
                     collateral,
                     &bundle.nonce,
                     bundle.fetched_at,
+                );
+                checks.push(deploy::manager_pinned(bound, &report));
+                checks.push(compose::settings(&report.info.tcb_info.app_compose));
+                checks.push(deploy::check(actions, &bundle.deployments));
+                checks.extend(deploy::file_checks(
+                    actions,
+                    &bundle.deployments,
+                    profile.as_ref(),
                 ));
             }
         }
@@ -165,6 +210,12 @@ pub fn machine(bundle: &Bundle, images: &Images, role: Role, extra: Vec<Check>) 
                 QUOTE_DEPENDENT
                     .map(|(link, id)| Check::new(link, id, Status::Unknown, "quote not verified")),
             );
+            checks.push(Check::new(
+                6,
+                provenance::ID,
+                Status::Unknown,
+                "quote not verified",
+            ));
             if role.connected() {
                 checks.push(Check::new(
                     4,
@@ -180,6 +231,17 @@ pub fn machine(bundle: &Bundle, images: &Images, role: Role, extra: Vec<Check>) 
                     Status::Unknown,
                     "quote not verified",
                 ));
+                checks.push(Check::new(
+                    7,
+                    compose::SETTINGS,
+                    Status::Unknown,
+                    "quote not verified",
+                ));
+                checks.push(deploy::unverified());
+                checks.extend(
+                    deploy::FILE_CHECKS
+                        .map(|id| Check::new(4, id, Status::Unknown, "quote not verified")),
+                );
             }
         }
     }
@@ -216,7 +278,8 @@ pub fn machine(bundle: &Bundle, images: &Images, role: Role, extra: Vec<Check>) 
         host: bundle.host.clone(),
         fetched_at: bundle.fetched_at,
         tier: tier(&checks, role.required()),
-        facts: facts(&report, &vm, td.as_ref()),
+        facts: facts(&report, &vm, td.as_ref(), workload),
+        profile,
         checks,
     })
 }
@@ -245,6 +308,7 @@ pub fn sample(instance_id: &str, tls_key: Option<String>, fetched_at: u64) -> Re
             key_provider_id: None,
             workload: None,
         },
+        profile: None,
         checks: verdict::CANDIDATE
             .iter()
             .filter(|id| **id != "listed_repeatedly")
@@ -258,6 +322,7 @@ mod sample {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::report::SDK_ONLY;
 
     #[test]
     fn dstack_attestation_leaves_every_quote_check_open() {
@@ -281,6 +346,40 @@ mod sample {
             assert_eq!(status(id), Some(Status::Unknown), "{id}");
         }
         assert!(matches!(review.tier, Tier::None | Tier::Contraindicated));
+    }
+
+    #[test]
+    fn an_sev_snp_envelope_is_named_in_the_unappraised_signature() {
+        let mut bundle = crate::bundle::sample("i1", &"aa".repeat(32), 0);
+        let mut report: serde_json::Value = serde_json::from_str(&bundle.report).unwrap();
+        report["dstack_attestation"] = include_str!("../tests/fixtures/snp/envelope.hex")
+            .trim()
+            .into();
+        bundle.report = report.to_string();
+        let images = Images::Cache(PathBuf::from("/nonexistent"));
+        let review = machine(&bundle, &images, Role::Candidate, Vec::new()).unwrap();
+        let signature = review
+            .checks
+            .iter()
+            .find(|c| c.id == "quote_signature")
+            .unwrap();
+        assert_eq!(signature.status, Status::Unknown);
+        assert!(
+            signature.detail.starts_with(SDK_ONLY),
+            "{}",
+            signature.detail
+        );
+        assert!(
+            signature
+                .detail
+                .contains("AMD SEV-SNP report v5 from a Turin CPU"),
+            "{}",
+            signature.detail
+        );
+        let status = |id: &str| review.checks.iter().find(|c| c.id == id).map(|c| c.status);
+        for (_, id) in QUOTE_DEPENDENT {
+            assert_eq!(status(id), Some(Status::Unknown), "{id}");
+        }
     }
 }
 

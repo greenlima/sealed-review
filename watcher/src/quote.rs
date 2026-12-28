@@ -78,7 +78,8 @@ fn describe(a: &Appraisal) -> String {
     )
 }
 
-fn tcb_status(a: &Appraisal) -> Status {
+/// `UpToDate` passes, `SWHardeningNeeded` warns, any other status fails.
+pub fn tcb_status(a: &Appraisal) -> Status {
     match a.status.as_str() {
         "UpToDate" => Status::Pass,
         "SWHardeningNeeded" => Status::Warn,

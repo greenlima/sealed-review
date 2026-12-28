@@ -27,6 +27,10 @@ pub struct Deployment {
     pub release: Release,
     /// `*` when the launcher started every service of the file.
     pub services: Vec<String>,
+    /// Those of `services` a later deploy of another file may have removed: a deploy removes the
+    /// services of its compose project its file does not define, and the log does not name the project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maybe_removed: Vec<String>,
 }
 
 /// What the launcher's log leaves running: the compose-manager image last started and the deployments.
@@ -36,7 +40,7 @@ pub struct Workload {
     pub deployments: Vec<Deployment>,
 }
 
-const EVERY_SERVICE: &str = "*";
+pub const EVERY_SERVICE: &str = "*";
 pub const MANAGER: &str = "compose-manager";
 
 fn text<'a>(action: &'a Value, key: &str) -> Option<&'a str> {
@@ -44,7 +48,7 @@ fn text<'a>(action: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// The services an action names: a JSON list, or the Python list repr the launcher writes.
-fn services(action: &Value) -> Vec<String> {
+pub fn services(action: &Value) -> Vec<String> {
     match action.get("services") {
         Some(Value::Array(items)) => items
             .iter()
@@ -71,19 +75,29 @@ fn slot(file: &str, service: &str) -> String {
     service.to_owned()
 }
 
-/// Replays the log once: each `compose_up` starts its services at its release, each `compose_down`
-/// stops the ones it names (all of its file's when it names none). A service the log never stops
-/// stays listed, as the log alone cannot show an orphan removed.
-pub fn workload(actions: &[Value]) -> Workload {
+/// Each running service by slot: its file, service, release and the position of its start.
+type Slots = BTreeMap<String, (String, String, Release, usize)>;
+
+/// The position of each file's last `compose_up`.
+type Ups = BTreeMap<String, usize>;
+
+/// Replays the log once: each `compose_up` starts its services at its release, and one naming no
+/// service replaces every earlier entry of its file, as compose-manager deploys with
+/// `--remove-orphans`; each `compose_down` stops the ones it names (all of its file's when it names
+/// none). Returns the compose-manager image last started, the running services and each file's last
+/// `compose_up`.
+fn replay(actions: &[Value]) -> (Option<String>, Slots, Ups) {
     let mut manager = None;
-    let mut running: BTreeMap<String, (String, String, Release)> = BTreeMap::new();
-    for action in actions {
+    let mut running = Slots::new();
+    let mut ups = Ups::new();
+    for (at, action) in actions.iter().enumerate() {
         let (kind, file) = (text(action, "action"), text(action, "file"));
         match (kind, file) {
             (Some("compose_manager_started"), _) => {
                 manager = text(action, "image").map(str::to_owned);
             }
             (Some("compose_up"), Some(file)) => {
+                ups.insert(file.to_owned(), at);
                 let release = Release {
                     sha256: text(action, "file_sha256").map(str::to_owned),
                     tag: text(action, "tag").map(str::to_owned),
@@ -91,17 +105,18 @@ pub fn workload(actions: &[Value]) -> Workload {
                 };
                 let mut named = services(action);
                 if named.is_empty() {
+                    running.retain(|_, (f, ..)| f != file);
                     named.push(EVERY_SERVICE.to_owned());
                 }
                 for service in named {
-                    let entry = (file.to_owned(), service.clone(), release.clone());
+                    let entry = (file.to_owned(), service.clone(), release.clone(), at);
                     running.insert(slot(file, &service), entry);
                 }
             }
             (Some("compose_down"), Some(file)) => {
                 let named = services(action);
                 if named.is_empty() {
-                    running.retain(|_, (f, _, _)| f != file);
+                    running.retain(|_, (f, ..)| f != file);
                     continue;
                 }
                 for service in named {
@@ -111,20 +126,32 @@ pub fn workload(actions: &[Value]) -> Workload {
             _ => {}
         }
     }
-    let mut grouped: BTreeMap<(String, Release), Vec<String>> = BTreeMap::new();
-    for (file, service, release) in running.into_values() {
-        grouped.entry((file, release)).or_default().push(service);
+    (manager, running, ups)
+}
+
+pub fn workload(actions: &[Value]) -> Workload {
+    let (manager, running, ups) = replay(actions);
+    let mut grouped: BTreeMap<(String, Release), (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for (file, service, release, at) in running.into_values() {
+        let later = ups.iter().any(|(other, &up)| *other != file && up > at);
+        let (services, maybe_removed) = grouped.entry((file, release)).or_default();
+        if later {
+            maybe_removed.push(service.clone());
+        }
+        services.push(service);
     }
     Workload {
         manager,
         deployments: grouped
             .into_iter()
-            .map(|((file, release), mut services)| {
+            .map(|((file, release), (mut services, mut maybe_removed))| {
                 services.sort();
+                maybe_removed.sort();
                 Deployment {
                     file,
                     release,
                     services,
+                    maybe_removed,
                 }
             })
             .collect(),
@@ -434,6 +461,49 @@ mod tests {
             files,
             vec![("canary.yaml", vec!["r4"]), ("glm.yaml", vec!["r3"])]
         );
+    }
+
+    #[test]
+    fn a_whole_file_deploy_replaces_its_files_entries_and_marks_what_another_may_have_removed() {
+        let whole = serde_json::json!({"action": "compose_up", "file": "glm.yaml", "file_sha256": "s2", "tag": "v3"});
+        let actions = [
+            up("glm.yaml", "s1", "v1", "['proxy', 'r1']"),
+            up("relay.yaml", "t", "v2", "['relay']"),
+            whole,
+            up("glm.yaml", "s3", "v4", "['proxy']"),
+        ];
+        let w = workload(&actions);
+        let seen: Vec<(&str, Vec<&str>, Vec<&str>)> = w
+            .deployments
+            .iter()
+            .map(|d| {
+                (
+                    d.file.as_str(),
+                    d.services.iter().map(String::as_str).collect(),
+                    d.maybe_removed.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("glm.yaml", vec!["*"], vec![]),
+                ("glm.yaml", vec!["proxy"], vec![]),
+                ("relay.yaml", vec!["relay"], vec!["relay"]),
+            ]
+        );
+        let starts: BTreeSet<usize> = replay(&actions)
+            .1
+            .into_values()
+            .map(|(.., at)| at)
+            .collect();
+        assert_eq!(starts, BTreeSet::from([1, 2, 3]));
+        let listed = serde_json::to_value(&w.deployments[0]).unwrap();
+        assert!(listed.get("maybe_removed").is_none());
+        let recorded: Deployment =
+            serde_json::from_value(serde_json::json!({"file": "a.yaml", "services": ["x"]}))
+                .unwrap();
+        assert!(recorded.maybe_removed.is_empty());
     }
 
     #[test]

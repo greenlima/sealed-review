@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::feed::Checkpoint;
 use crate::fetch::{USER_AGENT, capped};
 
 /// Read and compared, so one provider cannot show a different mirror; `--rpc` replaces them.
@@ -39,12 +40,18 @@ pub struct State {
     pub keys: usize,
     /// The feed keys the contract was created with, sorted.
     pub kids: Vec<String>,
+    /// The second mirror's last entry signed by P-256 alone, read when the feed has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Head>,
     pub head: Option<Head>,
 }
 
 #[derive(Deserialize)]
 struct FeedKey {
     kid: String,
+    /// Set by the second mirror for an ML-DSA-65 key an entry added.
+    #[serde(default)]
+    added_by: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,6 +112,8 @@ pub struct Report {
     pub agree: bool,
     pub locked: bool,
     pub same_keys: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_checkpoint: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub standing: Option<Standing>,
     pub ok: bool,
@@ -238,6 +247,8 @@ struct At<'a> {
     rpc: &'a str,
     contract: &'a str,
     height: u64,
+    /// Read the second mirror's checkpoint; the first has none.
+    checkpointed: bool,
 }
 
 impl At<'_> {
@@ -283,6 +294,11 @@ impl At<'_> {
             "{count} entries announced, {} returned",
             entries.len()
         );
+        let checkpoint = match self.checkpointed {
+            true => Some(self.view::<Head>("checkpoint", json!({})).await?),
+            false => None,
+        };
+        let created = feed_keys.into_iter().filter(|k| k.added_by.is_none());
         let state = State {
             code_hash: account["code_hash"]
                 .as_str()
@@ -292,7 +308,8 @@ impl At<'_> {
                 .as_array()
                 .context("view_access_key_list: no keys")?
                 .len(),
-            kids: sorted(feed_keys.into_iter().map(|k| k.kid).collect()),
+            kids: sorted(created.map(|k| k.kid).collect()),
+            checkpoint,
             head,
         };
         Ok((state, entries))
@@ -308,12 +325,19 @@ fn silent(rpc: &str, error: &anyhow::Error) -> Provider {
     }
 }
 
-async fn provider(client: &reqwest::Client, rpc: &str, contract: &str, height: u64) -> Provider {
+async fn provider(
+    client: &reqwest::Client,
+    rpc: &str,
+    contract: &str,
+    height: u64,
+    checkpointed: bool,
+) -> Provider {
     let at = At {
         client,
         rpc,
         contract,
         height,
+        checkpointed,
     };
     match at.read().await {
         Ok((state, entries)) => Provider {
@@ -338,8 +362,8 @@ async fn concurrently<T: Send + 'static>(
 }
 
 /// Reads the contract and all its entries from every provider at once, at the lowest final height
-/// among those that answer.
-pub async fn observe(contract: &str, rpcs: &[String]) -> Result<Observation> {
+/// among those that answer; and the second mirror's checkpoint if `checkpointed`.
+pub async fn observe(contract: &str, checkpointed: bool, rpcs: &[String]) -> Result<Observation> {
     ensure!(
         valid_account(contract),
         "{contract} is not a NEAR account id"
@@ -375,7 +399,7 @@ pub async fn observe(contract: &str, rpcs: &[String]) -> Result<Observation> {
         let (client, rpc, contract) = (client.clone(), rpc.clone(), contract.to_owned());
         async move {
             match h {
-                Ok(_) => provider(&client, &rpc, &contract, height).await,
+                Ok(_) => provider(&client, &rpc, &contract, height, checkpointed).await,
                 Err(e) => silent(&rpc, &e),
             }
         }
@@ -394,10 +418,21 @@ pub fn sorted(mut kids: Vec<String>) -> Vec<String> {
     kids
 }
 
-/// The mirror against a local feed's keys and entry hashes.
+/// Whether the mirror holds the feed's checkpoint; always, for a feed without one.
+pub fn same_checkpoint(state: &State, checkpoint: Option<&Checkpoint>) -> bool {
+    checkpoint.is_none_or(|c| {
+        state
+            .checkpoint
+            .as_ref()
+            .is_some_and(|h| (h.seq, h.sha256.as_str()) == (c.seq, c.sha256.as_str()))
+    })
+}
+
+/// The mirror against a local feed's keys, checkpoint and entry hashes.
 pub async fn check(
     contract: &str,
     kids: Vec<String>,
+    checkpoint: Option<&Checkpoint>,
     local: &[String],
     rpcs: &[String],
 ) -> Result<Report> {
@@ -406,12 +441,18 @@ pub async fn check(
         height,
         providers,
         agreed,
-    } = observe(contract, rpcs).await?;
+    } = observe(contract, checkpoint.is_some(), rpcs).await?;
     let state = agreed.map(|(s, _)| s);
     let locked = state.as_ref().is_some_and(|s| s.keys == 0);
     let same_keys = state.as_ref().is_some_and(|s| s.kids == kids);
+    let same_checkpoint = checkpoint.map(|_| {
+        state
+            .as_ref()
+            .is_some_and(|s| same_checkpoint(s, checkpoint))
+    });
     let standing = state.as_ref().map(|s| compare(s.head.as_ref(), local));
-    let ok = locked && same_keys && standing == Some(Standing::InSync);
+    let ok =
+        locked && same_keys && same_checkpoint != Some(false) && standing == Some(Standing::InSync);
     Ok(Report {
         contract: contract.to_owned(),
         height,
@@ -419,6 +460,7 @@ pub async fn check(
         agree: state.is_some(),
         locked,
         same_keys,
+        same_checkpoint,
         standing,
         ok,
     })
@@ -470,11 +512,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_second_mirrors_keys_and_checkpoint() {
+        let first: Vec<FeedKey> =
+            serde_json::from_str(r#"[{"kid":"a","public_key":"02","retired_by":null}]"#).unwrap();
+        assert_eq!(first[0].added_by, None);
+        let second: Vec<FeedKey> = serde_json::from_str(
+            r#"[{"alg":"ES256","kid":"a","public_key":"02","added_by":null,"retired_by":null},
+                {"alg":"ML-DSA-65","kid":"c","public_key":"00","added_by":7,"retired_by":null}]"#,
+        )
+        .unwrap();
+        let created: Vec<&str> = second
+            .iter()
+            .filter(|k| k.added_by.is_none())
+            .map(|k| k.kid.as_str())
+            .collect();
+        assert_eq!(created, ["a"]);
+
+        let checkpoint: Checkpoint = format!("44:{}", "ab".repeat(32)).parse().unwrap();
+        let mut state = State {
+            code_hash: "code".into(),
+            keys: 0,
+            kids: Vec::new(),
+            checkpoint: None,
+            head: None,
+        };
+        assert!(same_checkpoint(&state, None));
+        assert!(!same_checkpoint(&state, Some(&checkpoint)));
+        state.checkpoint = Some(head(44, "ab".repeat(32)));
+        assert!(same_checkpoint(&state, Some(&checkpoint)));
+        state.checkpoint = Some(head(43, "ab".repeat(32)));
+        assert!(!same_checkpoint(&state, Some(&checkpoint)));
+    }
+
     fn state(head: u64) -> State {
         State {
             code_hash: "code".into(),
             keys: 0,
             kids: vec!["a".into()],
+            checkpoint: None,
             head: Some(Head {
                 seq: head,
                 sha256: "ab".repeat(32),

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::Value as Json;
 use serde_yaml::Value as Yaml;
@@ -12,9 +12,12 @@ use crate::verdict::{Check, Status};
 /// Longest value shown as itself in a change; a longer one is shown by its SHA-256.
 const SHOWN: usize = 80;
 const ABSENT: &str = "absent";
+/// How many anchors deep a `<<` merge may reach.
+const MERGES: usize = 8;
 
 /// Mounts or settings that let a container start or change other containers.
 const CONTROL: [&str; 3] = ["docker.sock", "/var/run:/var/run", "privileged: true"];
+pub const SETTINGS: &str = "launcher_settings";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Service {
@@ -119,11 +122,148 @@ pub fn check(app_compose: &str) -> Check {
     Check::new(7, "compose_pinned", status, detail)
 }
 
-/// A compose file as YAML, with anchors resolved and `<<` merges applied.
+/// Link 7 on a model machine: names the host sets at deployment (`allowed_envs`) are measured
+/// by name only, so one given a default where a service that starts containers reads it is a
+/// setting that can change what gets started without a new compose hash.
+pub fn settings(app_compose: &str) -> Check {
+    let (status, detail, services) = steering(app_compose);
+    Check::new(7, SETTINGS, status, detail).about(services)
+}
+
+fn steering(app_compose: &str) -> (Status, String, Vec<String>) {
+    let unknown = |why: &str| (Status::Unknown, why.to_owned(), Vec::new());
+    let Ok(compose) = serde_json::from_str::<Json>(app_compose) else {
+        return unknown("app_compose is not JSON");
+    };
+    let allowed: BTreeSet<&str> = compose
+        .get("allowed_envs")
+        .and_then(Json::as_array)
+        .map(|names| names.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default();
+    if allowed.is_empty() {
+        return (
+            Status::Pass,
+            "the host sets no values at deployment (no allowed_envs)".into(),
+            Vec::new(),
+        );
+    }
+    let Some(yaml) = compose.get("docker_compose_file").and_then(Json::as_str) else {
+        return unknown("app_compose has no docker_compose_file");
+    };
+    let Ok(document) = document(yaml) else {
+        return unknown("the compose file is not YAML");
+    };
+    let Some(services) = document.get("services").and_then(Yaml::as_mapping) else {
+        return unknown("no services found in the compose file");
+    };
+    let mut steered = Vec::new();
+    let mut named = Vec::new();
+    let mut undefaulted = BTreeSet::new();
+    for (name, service) in services {
+        let Some(name) = name.as_str() else {
+            continue;
+        };
+        let text = serde_yaml::to_string(service).unwrap_or_default();
+        if !CONTROL.iter().any(|c| text.contains(c)) {
+            continue;
+        }
+        let mut takes = Vec::new();
+        for (setting, default) in references(&text, &allowed) {
+            match default {
+                Some(default) => takes.push(format!("{setting} (default {default})")),
+                None => {
+                    undefaulted.insert(setting);
+                }
+            }
+        }
+        if !takes.is_empty() {
+            steered.push(format!("{name} takes {}", takes.join(", ")));
+            named.push(name.to_owned());
+        }
+    }
+    let rest = if undefaulted.is_empty() {
+        String::new()
+    } else {
+        let rest: Vec<String> = undefaulted.into_iter().collect();
+        format!("; read there without a default: {}", rest.join(", "))
+    };
+    if steered.is_empty() {
+        return (
+            Status::Pass,
+            format!(
+                "{} names set by the host at deployment; none with a default reaches a service that \
+                 starts containers{rest}",
+                allowed.len()
+            ),
+            Vec::new(),
+        );
+    }
+    (
+        Status::Warn,
+        format!(
+            "{}: set by the host at deployment and measured by name only, so what is started can \
+             change without a new compose hash{rest}",
+            steered.join("; ")
+        ),
+        named,
+    )
+}
+
+/// Each `${NAME}`, `${NAME:-default}` or `${NAME-default}` in `text` naming an allowed name, with
+/// its default if not empty; `$${…}` is a literal, not a reference.
+fn references(text: &str, allowed: &BTreeSet<&str>) -> BTreeMap<String, Option<String>> {
+    let mut found: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("${") {
+        let escaped = rest[..at].ends_with('$');
+        let after = &rest[at + 2..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let inner = &after[..end];
+        rest = &after[end + 1..];
+        if escaped {
+            continue;
+        }
+        let (name, default) = match inner.split_once('-') {
+            Some((name, default)) => (name.trim_end_matches(':'), Some(default)),
+            None => (inner, None),
+        };
+        if !allowed.contains(name) {
+            continue;
+        }
+        let default = default.filter(|d| !d.is_empty()).map(str::to_owned);
+        let entry = found.entry(name.to_owned()).or_default();
+        if entry.is_none() {
+            *entry = default;
+        }
+    }
+    found
+}
+
+/// A compose file as YAML, with anchors resolved and `<<` merges applied. One pass of
+/// `apply_merge` leaves the merges of a merged anchor as keys, so it repeats until none is left.
 pub fn document(yaml: &str) -> Result<Yaml> {
     let mut document: Yaml = serde_yaml::from_str(yaml).context("not YAML")?;
-    document.apply_merge().context("its merge keys")?;
+    for _ in 0..MERGES {
+        if !merges(&document) {
+            return Ok(document);
+        }
+        document.apply_merge().context("its merge keys")?;
+    }
+    ensure!(!merges(&document), "merge keys nested over {MERGES} deep");
     Ok(document)
+}
+
+fn merges(value: &Yaml) -> bool {
+    match value {
+        Yaml::Mapping(map) => map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("<<") || merges(v)),
+        Yaml::Sequence(items) => items.iter().any(merges),
+        Yaml::Tagged(tagged) => merges(&tagged.value),
+        _ => false,
+    }
 }
 
 /// A value as compact JSON when short, else the SHA-256 of that JSON.
@@ -239,6 +379,36 @@ mod tests {
     }
 
     const PINNED: &str = "services:\n  api:\n    image: org/api@sha256:aa\n    volumes:\n      - /data:/data\nconfigs:\n  c:\n    content: unix:///var/run/docker.sock\n";
+
+    #[test]
+    fn merges_of_merged_anchors_apply_and_the_nearest_wins() {
+        let yaml = "x-base: &base\n  image: vendor/base@sha256:0\n  user: root\n  privileged: true\n\
+                    x-mid: &mid\n  <<: *base\n  user: app\nservices:\n  app:\n    <<: *mid\n    \
+                    privileged: false\n";
+        let app = document(yaml).unwrap()["services"]["app"].clone();
+        assert_eq!(app["image"].as_str(), Some("vendor/base@sha256:0"));
+        assert_eq!(app["user"].as_str(), Some("app"));
+        assert_eq!(app["privileged"].as_bool(), Some(false));
+        assert!(!merges(&app));
+    }
+
+    /// JSON that hides its depth in strings `serde_json` before 1.0.157 parsed again, without its
+    /// limit of 128 levels (RUSTSEC-2026-0650).
+    fn hidden_depth(layers: usize) -> String {
+        (0..layers).fold("1".to_owned(), |inner, _| {
+            let text = format!("{}{inner}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#)
+        })
+    }
+
+    #[test]
+    fn hidden_depth_is_refused_not_followed_until_the_stack_ends() {
+        let hostile = hidden_depth(400);
+        assert!(serde_json::from_str::<serde_json::Value>(&hostile).is_err());
+        assert_eq!(appraise(&hostile).0, Status::Unknown);
+    }
 
     #[test]
     fn pinned_without_control_passes() {
@@ -371,5 +541,57 @@ mod tests {
     fn a_compose_without_its_file_is_an_error() {
         assert!(changes("{}", &compose(SHARED)).is_err());
         assert!(changes(&compose(SHARED), "not json").is_err());
+    }
+
+    fn app_compose(allowed: &[&str], yaml: &str) -> String {
+        serde_json::json!({"allowed_envs": allowed, "docker_compose_file": yaml}).to_string()
+    }
+
+    const LAUNCHER: &str = "services:\n  launcher:\n    image: org/launcher@sha256:aa\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n    environment:\n      - LAUNCHER_CHANNEL=${LAUNCHER_CHANNEL:-latest}\n      - MIN_AGE=${CM_MIN_TAG_AGE_HOURS:-0}\n      - BEARER_TOKEN=${BEARER_TOKEN}\n      - REGISTRY_USER=${DOCKER_REGISTRY_USER:-}\n  certbot:\n    image: org/certbot@sha256:bb\n    command: certonly --email ${CERTBOT_EMAIL:-ops@example.invalid}\n";
+
+    #[test]
+    fn settings_with_a_default_reaching_the_launcher_warn_and_the_rest_are_listed() {
+        let allowed = [
+            "BEARER_TOKEN",
+            "CM_MIN_TAG_AGE_HOURS",
+            "LAUNCHER_CHANNEL",
+            "DOCKER_REGISTRY_USER",
+            "CERTBOT_EMAIL",
+        ];
+        let check = settings(&app_compose(&allowed, LAUNCHER));
+        assert_eq!(check.status, Status::Warn, "{}", check.detail);
+        assert_eq!(
+            check.detail,
+            "launcher takes CM_MIN_TAG_AGE_HOURS (default 0), LAUNCHER_CHANNEL (default latest): set \
+             by the host at deployment and measured by name only, so what is started can change \
+             without a new compose hash; read there without a default: BEARER_TOKEN, \
+             DOCKER_REGISTRY_USER"
+        );
+        assert_eq!(check.services, ["launcher"]);
+        assert_eq!((check.link, check.id), (7, SETTINGS));
+    }
+
+    #[test]
+    fn a_compose_without_allowed_envs_passes() {
+        let check = settings(&serde_json::json!({"docker_compose_file": LAUNCHER}).to_string());
+        assert_eq!(check.status, Status::Pass, "{}", check.detail);
+        assert_eq!(
+            check.detail,
+            "the host sets no values at deployment (no allowed_envs)"
+        );
+    }
+
+    #[test]
+    fn defaults_outside_a_service_that_starts_containers_and_escaped_references_pass() {
+        let yaml = "services:\n  launcher:\n    image: org/launcher@sha256:aa\n    privileged: true\n    command: echo $${LAUNCHER_CHANNEL:-latest} ${BEARER_TOKEN}\n  certbot:\n    image: org/certbot@sha256:bb\n    command: certonly --email ${CERTBOT_EMAIL:-ops@example.invalid}\n";
+        let allowed = ["BEARER_TOKEN", "LAUNCHER_CHANNEL", "CERTBOT_EMAIL"];
+        let check = settings(&app_compose(&allowed, yaml));
+        assert_eq!(check.status, Status::Pass, "{}", check.detail);
+        assert_eq!(
+            check.detail,
+            "3 names set by the host at deployment; none with a default reaches a service that \
+             starts containers; read there without a default: BEARER_TOKEN"
+        );
+        assert!(check.services.is_empty());
     }
 }

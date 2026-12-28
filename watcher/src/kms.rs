@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::events;
 use crate::report::Event;
 
 /// The key service a machine measured into RTMR3 at boot (dstack's `key-provider` event).
@@ -10,16 +11,10 @@ pub struct Provider {
     pub id: String,
 }
 
-/// Trusted only as far as `rtmr_replay` and `rtmr3_events` pass; none unless exactly one such event.
+/// Trusted only as far as `rtmr_replay` and `rtmr3_events` pass; none unless the boot measured
+/// exactly one such event.
 pub fn measured(events: &[Event]) -> Option<Provider> {
-    let mut found = events
-        .iter()
-        .filter(|e| e.imr == 3 && e.event == "key-provider");
-    let event = found.next()?;
-    if found.next().is_some() {
-        return None;
-    }
-    serde_json::from_slice(&hex::decode(&event.event_payload).ok()?).ok()
+    serde_json::from_slice(&events::booted(events, "key-provider")?).ok()
 }
 
 /// The compose's `key_provider_id`; empty means any key service is accepted.
@@ -47,6 +42,7 @@ mod tests {
         let events = [
             event(2, "key-provider", r#"{"name":"forged","id":"00"}"#),
             event(3, "key-provider", r#"{"name":"kms","id":"3059"}"#),
+            event(3, "system-ready", ""),
         ];
         assert_eq!(
             measured(&events),
@@ -56,8 +52,10 @@ mod tests {
             })
         );
         assert_eq!(measured(&events[..1]), None);
-        let twice = [events[1].clone(), events[1].clone()];
+        let [_, provider, end] = events;
+        let twice = [provider.clone(), provider.clone(), end.clone()];
         assert_eq!(measured(&twice), None);
+        assert_eq!(measured(&[end, provider]), None);
     }
 
     #[test]

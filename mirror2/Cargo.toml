@@ -1,0 +1,55 @@
+[package]
+name = "mirror2"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "NEAR contract that mirrors the signed feed with a post-quantum signature: after a checkpoint, an entry needs a feed key's ES256 and ML-DSA-65 signatures"
+repository = "https://github.com/greenlima/sealed-review.git"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# NEP-330 reproducible build: `cargo near build reproducible-wasm` runs in this image, identified by its digest.
+[package.metadata.near.reproducible_build]
+image = "sourcescan/cargo-near:0.22.0-rust-1.99.1"
+image_digest = "sha256:c9655eaf7436b90c87ea8b25739f91063032c5c30ba24cfeafe72c142943b5bb"
+passed_env = []
+container_build_command = ["cargo", "near", "build", "non-reproducible-wasm", "--locked"]
+
+[dependencies]
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+near-sdk = { version = "5.30", default-features = false }
+slh-dsa = { version = "0.2", default-features = false }
+
+[dev-dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+near-sdk = { version = "5.30", default-features = false, features = ["unit-testing"] }
+pkcs8 = { version = "0.11", features = ["alloc"] }
+ring = "0.17"
+slh-dsa = "0.2"
+
+[profile.release]
+codegen-units = 1
+opt-level = "z"
+lto = true
+debug = false
+panic = "abort"
+overflow-checks = true
+
+# SLH-DSA's verification runs in wasm: built for speed, an append costs a tenth less gas, and the
+# contract is smaller.
+[profile.release.package.slh-dsa]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

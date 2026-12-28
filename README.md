@@ -1,6 +1,6 @@
 # Countersign
 
-> This is `main`, release `0.3.1`: see [Releases](#releases).
+> This is `main`, release `0.4.0`: see [Releases](#releases).
 
 Confidential AI asks you to trust that the provider's hardware runs the code it claims, and the provider
 usually issues that evidence itself. A receipt proves afterwards what a machine signed; Countersign decides
@@ -24,8 +24,9 @@ beforehand whether to send your prompt, on a review signed by someone other than
 - **Readable by other contracts.** The mirror answers `hosts` and `latest(host)` with each host's current
   verdict, so a NEAR contract or app can act on the same review.
 - **Rerunnable by anyone.** The evidence behind each entry is published with it, and a public check compares
-  the feed with its mirror four times a day. It fails when a current verdict expires within a day or a reviewed
-  machine now runs another workload: the cue for a new review, usually signed within a day.
+  the feed with its mirror, usually about once a day (GitHub starts scheduled runs on a best-effort basis).
+  It fails when a current verdict expires within a day or a reviewed machine now runs another workload: the
+  cue for a new review, usually signed within a day.
 
 Countersign is for any provider that runs inference or other workloads in TEEs, and starts with NEAR AI,
 the first provider its feed reviews. The watcher reviews any model NEAR AI serves in a TEE through NEAR's
@@ -55,6 +56,11 @@ Licensed under the [Apache License 2.0](LICENSE). Report a vulnerability private
 Every feed entry names the build that drafted it. [CHANGELOG.md](CHANGELOG.md) lists each release in full, and
 [ROADMAP.md](ROADMAP.md) what comes next.
 
+- `0.4.0` (28 Dec): entries can carry a second, post-quantum signature, and a second mirror contract checks
+  both; neither is in use yet. `ask` encrypts to one reviewed instance's own key, `models` lists NEAR's sealed
+  models, and `drift` fails on a machine no verdict covers that the gate would admit. New checks name
+  the running services that can get a machine's quotes, read the deployment files and NEAR's build
+  attestations, and compare each launcher log with the one behind the previous entry.
 - `0.3.1` (21 Dec): a NEAR report that carries `dstack_attestation` (AMD SEV-SNP or Intel TDX evidence that
   only NEAR's SDK verifies) is no longer appraised from its Intel quote: its quote checks stay unknown, so the
   machine cannot pass and `ask` never encrypts to its key; `drift` reports the field as a change.
@@ -73,7 +79,8 @@ Every feed entry names the build that drafted it. [CHANGELOG.md](CHANGELOG.md) l
   the gateway machine and says what each change means.
 - `0.1.1` (22 Nov): NEAR's gateway lists a machine once for each context group it serves (base and long
   context). The watcher keeps one review of such a machine, only when every listing gives the same review,
-  and names the repeat in the route's `candidates` check; when the listings differ, it refuses the answer.
+  and names the repeat in the route's `candidates` check; when the listings differ, it refuses the answer
+  (from `0.4.0`, only when they differ in a fact; see the [changelog](CHANGELOG.md)).
 - `0.1.0` (14 Nov): the first release, the tag
   [`submission-2026-11-14`](https://github.com/greenlima/sealed-review/tree/submission-2026-11-14).
 
@@ -88,7 +95,7 @@ cargo test -p watcher
 alias watcher=target/release/watcher
 watcher verify --feed feed --key feed-public-a.pem --key feed-public-b.pem
 watcher mirror --contract sealed-review-feed.testnet --feed feed --key feed-public-a.pem --key feed-public-b.pem
-watcher gate --contract sealed-review-feed.testnet --key feed-public-a.pem --key feed-public-b.pem
+watcher gate --host cloud-api.near.ai/z-ai/glm-5.3-flash --contract sealed-review-feed.testnet --key feed-public-a.pem --key feed-public-b.pem
 cargo test -p watcher nothing_is_sent_to_an_unreviewed_machine
 ```
 
@@ -153,6 +160,15 @@ automatic translation, and the Swedish version applies.
 - **Providers that run AI in TEEs:** they can point to an independent review that expires, rather than to
   their own word.
 
+## Findings not yet published
+
+A finding told to a provider privately may stay unpublished while the provider is in contact
+([Independence](METHOD.md#independence)). This section says how many there are and what each waits on,
+never what they are, and is updated with each release.
+
+- **NEAR AI:** 6, told privately on 2 November, 14 December, 26 December and 27 December 2026, waiting on NEAR's
+  answer.
+
 ## Related work
 
 Other tools check confidential-AI attestation, NEAR AI's included, and some go further in places. Brave's
@@ -179,10 +195,11 @@ tool's result, a rebuild or a recorded reference value for instance, as one of i
 
 ## What you need
 
-- Rust 1.92 or later for the watcher; Rust 1.99.1 for the mirror contract (pinned in
-  `mirror/rust-toolchain.toml`, installed by rustup on first use).
+- Rust 1.92 or later for the watcher; Rust 1.99.1 for the mirror contracts (pinned in
+  `mirror/rust-toolchain.toml` and `mirror2/rust-toolchain.toml`, installed by rustup on first use).
 - Network access to NEAR's gateway (`cloud-api.near.ai`), Intel's PCS, NVIDIA's attestation service,
-  GitHub (for the dstack OS image) and the
+  GitHub (for the dstack OS image, NEAR's deployment files from `raw.githubusercontent.com`, and whether
+  their commits are on the default branch and NEAR's images' build attestations, from `api.github.com`) and the
   three NEAR testnet RPC providers named below; for a direct endpoint, the endpoint itself and NEAR's
   endpoint registry (`completions.near.ai`).
 
@@ -199,7 +216,7 @@ See: the binary at `target/release/watcher`; every test passes without network a
 
 ```sh
 alias watcher=target/release/watcher
-watcher gateway fetch --out gateway
+watcher gateway fetch --model z-ai/glm-5.3-flash --out gateway
 ```
 
 See: `<TLS key>: N candidate listing(s); saved gateway/answer-<time>.json; 0 earlier answer(s) kept, 0
@@ -207,20 +224,21 @@ dropped (24 h old)`. Each answer is kept in `gateway` for 24 hours. A candidate 
 least 2 hours apart list it alike, so fetch again two hours or more later:
 
 ```sh
-watcher gateway fetch --out gateway
+watcher gateway fetch --model z-ai/glm-5.3-flash --out gateway
 watcher gateway image gateway
 watcher gateway check gateway
 ```
 
 See: `kept: an answer fetched 2.3 h ago, 21.7 h left`, then the OS images of the gateway and of each
-candidate, then, per candidate, how its listings counted (`listed with the same review by 2 answers over
-2.3 h within 24 hours`), then the route's review of the newest answer as JSON: the gateway machine's checks,
-each candidate's, and the route's own two checks. Each check has its link of the chain, its status (`pass`,
+candidate, then, per candidate, how its listings counted (`listed with the same review by 2 of 2 answers
+over 2.3 h within 24 hours`), then the route's review of the newest answer as JSON: the gateway machine's
+checks, each candidate's, and the route's own three checks (`gateway_replicas` names the gateway machine
+of each answer and how many answers it gave). Each check has its link of the chain, its status (`pass`,
 `warn`, `fail`, `unknown`) and the reason, and each review its `tier` (`affirming`, `warning`,
 `contraindicated` or `none`). The route is at most `warning`, because no client can see which machine the
 gateway forwards to (`forwarding_observable`). A candidate listed once, or by answers less than 2 hours
-apart, warns (`listed_repeatedly`). `gateway fetch --model <model id>` reviews the route for another model
-(the default is `z-ai/glm-5.3-flash`).
+apart, warns (`listed_repeatedly`). `--model` names the model's id in the gateway's catalog; another
+sealed model (step 2c lists them) gives its own route, in a directory of its own.
 
 To see what changed in the gateway's compose since an earlier gateway entry, give that entry's evidence
 (section 3 downloads it):
@@ -262,6 +280,36 @@ watcher diff near/before.json near/machine-1.json
 See: what differs between two saved bundles (facts, check statuses, tier, launcher log) and whether they
 are the same instance. Any two bundles of one endpoint work, including bundles from an entry's released
 evidence (step 3b).
+
+To see what a saved bundle's launcher log left running at a moment, or what it did between two (times in
+UTC):
+
+```sh
+watcher at near/machine-1.json --time 2026-11-07T12:00Z
+watcher at near/machine-1.json --from 2026-11-06 --to 2026-11-08
+```
+
+The log keeps about seven days of actions and the deploy behind each running project, so a moment before
+its first action reads `before_log`, and a file started whole then stopped by service name may still be
+listed. In the changes, `reviewed` is what ran at `--from` and `now` what ran at `--to`.
+
+## 2c. List NEAR's sealed models
+
+```sh
+watcher models --save models.json
+watcher models --save models-later.json --previous models.json
+```
+
+See: the models NEAR serves on its own machines, grouped by the machine each answer names, each machine
+with the deployment files and services its launcher log leaves running (as the answer states it,
+unchecked here), then the models left out and why: a third party's attestation, served at the vendor outside a TEE (NEAR's
+"Incognito" models), or no machine in the answer. It reads the gateway's catalog and one keyless
+attestation answer per model, about 20 seconds; no collateral or GPU verdict is fetched, so this is a
+listing, not a review. `--save` keeps everything as received and `--from models.json` lists it again
+offline. With `--previous`, it also names the models and machines that came or went since that run, and
+exits with an error if any did, so a scheduled run notices a new model. From `0.4.0`, each gateway entry's
+evidence release (step 3b) holds the run of its signing session as `models.json`; compare a run of yours
+with it, or two entries' runs with each other (`--from` one, `--previous` the other).
 
 ## 3. Verify the signed feed
 
@@ -330,10 +378,39 @@ watcher gateway check evidence/$seq/gateway
 jq -c '{nonce, fetched_at}' evidence/$seq/gateway/answer-*.json
 ```
 
+From release 0.4.0, `draft` adds `launcher_log_continuous` to each model machine by comparing its log with
+the evidence of the host's entry before it; `check` leaves that check out, and its detail in the entry names
+that earlier entry, whose evidence is released the same way.
+
 An entry is rerun with the build that drafted it, which it names in `ear_verifier_id.build`. Entries
 drafted by `sealed-review-watcher/0.1.0` or `0.1.1` carry `gateway.json` and a direct sweep instead; check
 out the tag `submission-2026-11-14` or `maintenance-0.1.1`, build, and run
 `watcher gateway check evidence/$seq/gateway.json --direct evidence/$seq/near`.
+
+## 3c. Tamper with the evidence
+
+A copy of a released bundle with one thing changed must be refused. With entry 39's evidence downloaded as
+in 3b (`seq=000039`), each `tamper` line writes a changed copy with `jq` and prints its tier and failing
+checks:
+
+```sh
+m=evidence/000039/near/machine-6.json
+tamper() { jq "$1" $m > tampered.json && watcher check tampered.json | jq -c '{tier, fail: [.checks[] | select(.status == "fail") | .id]}'; }
+tamper '.'
+tamper '.nonce = ("00" * 32)'
+tamper '.peer_spki_sha256 = ("11" * 32)'
+tamper '.report |= (fromjson | .compose_manager_attestation.actions[1].timestamp |= sub("2026"; "2025") | tojson)'
+tamper '.report |= (fromjson | .compose_manager_attestation.actions |= del(.[1:4]) | tojson)'
+```
+
+See, in order:
+
+- The copy `jq` rewrote unchanged: `"fail":[]`.
+- A replayed report, answering another nonce: `contraindicated`, failing `nonce_fresh`, `launcher_log_bound`
+  and `gpu`, since the quote's report data, the log's binding and the GPU evidence each carry the nonce asked.
+- Another TLS key on the connection: `contraindicated`, failing `tls_bound`.
+- One launcher-log action edited, then three dropped: `contraindicated`, failing `launcher_log_bound` each
+  time, since the log no longer recomputes to the hash the quote carries.
 
 ## 4. Compare the feed with its NEAR testnet mirror
 
@@ -369,13 +446,14 @@ Every `append` that added an entry is also listed on a block explorer, a third v
 chain, for example [NearBlocks](https://testnet.nearblocks.io/address/sealed-review-feed.testnet), whose
 Access Keys tab is empty.
 
-Steps 3 and 4 also run four times a day in public, in `.github/workflows/check.yml`, without secrets, as
-three jobs that mean different things:
+Steps 3 and 4 also run in public, in `.github/workflows/check.yml`, without secrets: whenever the feed changes,
+and scheduled four times a day (GitHub starts scheduled runs on a best-effort basis, so usually about once a day).
+They run as three jobs that mean different things:
 
 - `feed` fails when an entry does not verify or the mirror does not confirm the feed: the feed is broken
   (or a testnet RPC provider did not answer, which a rerun tells apart).
-- `released` builds the watcher of `0.1.0` (the tag `submission-2026-11-14`), `0.1.1` and `0.2.0`,
-  and verifies the whole feed with each: an entry a released build cannot read fails it.
+- `released` builds the watcher of `0.1.0` (the tag `submission-2026-11-14`), `0.1.1`, `0.2.0`, `0.3.0`
+  and `0.3.1`, and verifies the whole feed with each: an entry a released build cannot read fails it.
 - `review` runs only after `feed` passes, and fails when a current verdict of a host that has not ended
   expires within 24 hours, or a reviewed machine now runs another workload or boots other code than its
   verdict recorded: the feed is sound, and a new review is due. Until it comes, the gate keeps passing the
@@ -390,24 +468,28 @@ watcher drift --feed feed --key feed-public-a.pem --key feed-public-b.pem
 See: per host, each machine reached, the gateway machine included, as `unchanged`, `changed` (what the
 change means, such as "new kernel", then each value as reviewed → now), `unrecorded` (an entry from before
 workloads were recorded), `replica` (booted and running exactly like a reviewed machine but for its instance
-id), `not_reviewed` (a machine no verdict covers, which the gate refuses) or `not_reached`. A reviewed
-machine whose report now attests another TLS key is `changed` too ("new TLS key: a gate holding this verdict
-refuses the machine"). Add `--json` for the result as JSON. See its runs under the repository's Actions tab.
+id), `not_reviewed` (a machine no verdict covers) or `not_reached`. The gate refuses a `not_reviewed` machine
+with a TLS key of its own; the gateway's instances share one key, so there it does not, `admitted` is true and
+the command fails, as for `changed`: the gateway was redeployed and a new review is due. A reviewed
+machine whose launcher log, on the same boot, no longer holds the actions in the entry's released evidence
+is `changed` too ("the launcher log lost earlier actions of this boot"); `drift` reads that evidence from the
+entry's GitHub release. So is a reviewed machine whose report now attests another TLS key ("new TLS key: a
+gate holding this verdict refuses the machine"). Add `--json` for the result as JSON. See its runs under the repository's Actions tab.
 
 ## 5. Gate a request
 
 ```sh
-watcher gate --contract sealed-review-feed.testnet --key feed-public-a.pem --key feed-public-b.pem
+watcher gate --host cloud-api.near.ai/z-ai/glm-5.3-flash --contract sealed-review-feed.testnet --key feed-public-a.pem --key feed-public-b.pem
 ```
 
 See: whether a request to the gateway route of GLM 5.3 Flash may be sent, and to which machines. Only an
 unexpired `affirming` verdict passes; `--accept warning` also lets `warning` through, and `open` lists every
 check of the verdict that did not pass, with its reason (each check id is explained in
-[METHOD.md](METHOD.md)). `--host` names another host; for an ended host, the refusal names the entry that
-ended it and its successor.
+[METHOD.md](METHOD.md)). `--host` names the feed's name for the route, `cloud-api.near.ai/<model id>`, or a
+direct host; for an ended host, the refusal names the entry that ended it and its successor.
 
 ```sh
-NEARAI_API_KEY=... watcher ask --contract sealed-review-feed.testnet --key feed-public-a.pem --key feed-public-b.pem --accept warning --prompt "Hello"
+NEARAI_API_KEY=... watcher ask --host cloud-api.near.ai/z-ai/glm-5.3-flash --contract sealed-review-feed.testnet --key feed-public-a.pem --key feed-public-b.pem --accept warning --prompt "Hello"
 ```
 
 See: a table of each check the verdict did not pass, with its reason: without `--accept warning`, under
@@ -453,6 +535,21 @@ rpc '{"jsonrpc":"2.0","id":1,"method":"query","params":{"request_type":"view_acc
 
 See: `build_info` names the image digest and `git+https://github.com/greenlima/sealed-review.git?rev=…`; the
 build prints a `SHA-256 checksum bs58` equal to the deployed `code_hash`; and the account has `0` keys.
+
+### The second mirror
+
+```sh
+cd mirror2
+cargo test
+```
+
+See: the contract's tests pass. `mirror2/` also requires a post-quantum signature: after a checkpoint, the
+last entry signed by P-256 alone and pinned by its SHA-256, an entry needs one ES256 signature and one
+ML-DSA-65 signature, each by a feed key still in use, and an SLH-DSA-SHA2-128s one too once an entry has
+added an SLH-DSA key. It holds the whole chain from entry 1, so up to the
+checkpoint it checks ES256 alone, as the first mirror does. It is built and locked the same way; its
+account, its ML-DSA-65 keys and the checkpoint are published when it is deployed. The first mirror cannot
+change, so it keeps checking ES256 only.
 
 ## 7. Side by side with NEAR's own SDK
 

@@ -53,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        release: [submission-2026-11-14, maintenance-0.1.1, v0.2.0, v0.3.0]
+        release: [submission-2026-11-14, maintenance-0.1.1, v0.2.0, v0.3.0, v0.3.1]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,4 +103,4 @@ jobs:
       - name: Each reviewed machine still runs the workload and boot its verdict recorded
         run: |
           target/release/watcher drift --feed feed --key feed-public-a.pem --key feed-public-b.pem > drift.json \
-            || { echo "::error::a reviewed machine changed since its verdict (a new review is due), or a host did not answer (see the log)"; exit 1; }
+            || { echo "::error::a reviewed machine changed since its verdict or the gate admits one in no verdict (a new review is due), or a host did not answer (see the log)"; exit 1; }

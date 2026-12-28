@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::bundle::{Bundle, MAX_AGE_SECS, Sweep};
 use crate::gateway;
 use crate::launcher::Workload;
+use crate::pq;
 use crate::review::{Facts, Review};
 use crate::verdict::{Check, Status, Tier};
 
@@ -20,11 +21,14 @@ pub const POLICY: &str = "sealed-review/near-dstack/1";
 /// An entry expires three days after the oldest fetch it reviews: for a gateway entry, its newest
 /// answer, since the earlier answers only confirm the candidates' listings.
 pub const LIFETIME_SECS: u64 = 3 * 24 * 60 * 60;
-/// The review method this build drafts by and knows how to read (METHOD.md).
+/// The latest review method this build knows how to read and draft by (METHOD.md); a draft follows
+/// the method in force at its time.
 pub const METHOD: u32 = 1;
+/// The first method whose gateway entries name the gateway as their host, with a section per route.
+pub const ROUTES_METHOD: u32 = 2;
 /// A new method is announced in a signed entry at least this long before it applies.
 const ANNOUNCE_SECS: u64 = 7 * 24 * 60 * 60;
-const ALG: &str = "ES256";
+pub const ALG: &str = "ES256";
 const DEVELOPER: &str = "sealed-review";
 const BUILD: &str = concat!("sealed-review-watcher/", env!("CARGO_PKG_VERSION"));
 const KEY_RELEASE: &str = "key release: the app's keys go to any code its key-release contracts admit; those contracts are not checked";
@@ -34,11 +38,15 @@ const NOT_REVIEWED: [&str; 3] = [
     CODE,
     "machines: only the machines the last 24 hours' fetches reached; others may serve the same host",
 ];
-const GATEWAY_NOT_REVIEWED: [&str; 4] = [
+const FORWARDING: &str = "forwarding: which machine the gateway forwards a request to; the candidates are not an inventory of those machines";
+const ANSWERS: &str = "answers: a verdict reviews machines, not answers; watcher ask checks each answer's response signature, and a streamed answer may be signed by the gateway only";
+const GATEWAY_NOT_REVIEWED: [&str; 4] = [KEY_RELEASE, CODE, FORWARDING, ANSWERS];
+const ROUTES_NOT_REVIEWED: [&str; 5] = [
     KEY_RELEASE,
     CODE,
-    "forwarding: which machine the gateway forwards a request to; the candidates are not an inventory of those machines",
-    "answers: a verdict reviews machines, not answers; watcher ask checks each answer's response signature, and a streamed answer may be signed by the gateway only",
+    FORWARDING,
+    ANSWERS,
+    "other models: only the routes with a section here; the gateway serves more",
 ];
 /// DER SubjectPublicKeyInfo prefix of an uncompressed P-256 public key.
 const SPKI_P256: [u8; 26] = [
@@ -63,12 +71,6 @@ pub struct Key {
 }
 
 impl Key {
-    pub fn read(path: &Path) -> Result<Self> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        Self::from_pem(&text)
-    }
-
     pub fn from_pem(text: &str) -> Result<Self> {
         ensure!(
             text.contains("-----BEGIN PUBLIC KEY-----"),
@@ -106,31 +108,123 @@ impl Key {
     }
 }
 
-/// The feed's keys, each on its own YubiKey; the first one not retired signs new drafts.
+/// The last entry signed by P-256 alone: its sequence number and the SHA-256 (hex) of
+/// its compact JWS. Every later entry also needs an ML-DSA-65 signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub seq: u64,
+    pub sha256: String,
+}
+
+impl std::str::FromStr for Checkpoint {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let (seq, sha256) = text
+            .split_once(':')
+            .context("a checkpoint is <seq>:<sha256>")?;
+        let sha256 = sha256.to_ascii_lowercase();
+        ensure!(
+            sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "the checkpoint's hash is not 64 hex digits"
+        );
+        Ok(Self {
+            seq: seq.parse().context("the checkpoint's sequence number")?,
+            sha256,
+        })
+    }
+}
+
+/// The feed's keys: P-256 keys, each on its own YubiKey, the first one not retired signing new
+/// drafts; and post-quantum keys: ML-DSA-65 keys, one of which also signs every entry after the
+/// checkpoint, and the SLH-DSA-SHA2-128s keys entries add, one of which then signs every entry.
 #[derive(Clone)]
-pub struct Keys(Vec<Key>);
+pub struct Keys {
+    p256: Vec<Key>,
+    pq: Vec<pq::Public>,
+    checkpoint: Option<Checkpoint>,
+}
+
+/// The most keys of one post-quantum type a feed holds, given and added, as the second mirror
+/// counts them.
+const MAX_PQ: usize = 8;
 
 impl Keys {
-    pub fn read(paths: &[PathBuf]) -> Result<Self> {
-        Self::new(paths.iter().map(|p| Key::read(p)).collect::<Result<_>>()?)
+    /// Reads each PEM file as a P-256 or an ML-DSA-65 public key.
+    pub fn read(paths: &[PathBuf], checkpoint: Option<Checkpoint>) -> Result<Self> {
+        let (mut p256, mut pq) = (Vec::new(), Vec::new());
+        for path in paths {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            match Key::from_pem(&text) {
+                Ok(key) => p256.push(key),
+                Err(_) => pq.push(pq::Public::from_pem(&text).with_context(|| {
+                    format!(
+                        "{} is neither a P-256 nor a post-quantum public key",
+                        path.display()
+                    )
+                })?),
+            }
+        }
+        Self::with_pq(p256, pq, checkpoint)
     }
 
+    #[cfg(test)]
     pub fn new(keys: Vec<Key>) -> Result<Self> {
-        ensure!(!keys.is_empty(), "no feed key given");
-        let mut seen = HashSet::with_capacity(keys.len());
+        Self::with_pq(keys, Vec::new(), None)
+    }
+
+    pub fn with_pq(
+        p256: Vec<Key>,
+        pq: Vec<pq::Public>,
+        checkpoint: Option<Checkpoint>,
+    ) -> Result<Self> {
+        ensure!(!p256.is_empty(), "no P-256 feed key given");
         ensure!(
-            keys.iter().all(|k| seen.insert(k.kid.as_str())),
+            pq.is_empty() == checkpoint.is_none(),
+            "ML-DSA-65 keys and --checkpoint come together: the checkpoint is the last entry they do not sign"
+        );
+        if let Some(key) = pq.iter().find(|k| k.alg != pq::Alg::MlDsa) {
+            bail!(
+                "{} key {} is given; the feed's {} keys join through its entries",
+                key.alg.name(),
+                key.kid,
+                key.alg.name()
+            );
+        }
+        let mut seen = HashSet::with_capacity(p256.len() + pq.len());
+        let kids = p256.iter().map(|k| &k.kid).chain(pq.iter().map(|k| &k.kid));
+        ensure!(
+            kids.into_iter().all(|kid| seen.insert(kid.as_str())),
             "a feed key is given twice"
         );
-        Ok(Self(keys))
+        Ok(Self {
+            p256,
+            pq,
+            checkpoint,
+        })
     }
 
+    /// The P-256 keys, then the post-quantum keys, as a mirror created with them lists them.
     pub fn kids(&self) -> Vec<String> {
-        self.0.iter().map(|k| k.kid.clone()).collect()
+        let p256 = self.p256.iter().map(|k| k.kid.clone());
+        p256.chain(self.pq.iter().map(|k| k.kid.clone())).collect()
+    }
+
+    pub fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.checkpoint.as_ref()
     }
 
     fn get(&self, kid: &str) -> Option<&Key> {
-        self.0.iter().find(|k| k.kid == kid)
+        self.p256.iter().find(|k| k.kid == kid)
+    }
+
+    fn get_pq(&self, kid: &str) -> Option<&pq::Public> {
+        self.pq.iter().find(|k| k.kid == kid)
+    }
+
+    fn after_checkpoint(&self, seq: u64) -> bool {
+        self.checkpoint.as_ref().is_some_and(|c| seq > c.seq)
     }
 }
 
@@ -139,6 +233,16 @@ struct Header {
     alg: String,
     typ: String,
     kid: String,
+    /// Signatures by the feed's other key types; released builds and the locked mirror ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sr_sigs: Vec<Cosignature>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Cosignature {
+    alg: String,
+    kid: String,
+    sig: String,
 }
 
 /// An entry's place in the feed; part of the signed claims.
@@ -152,6 +256,25 @@ pub struct Link {
     pub corrects: Option<Correction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retires: Option<Retirement>,
+    /// Released builds and the locked mirror ignore this field and read the entry's verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adds: Option<Addition>,
+    /// From this entry on, entries signed by this post-quantum key are refused. It rides on a
+    /// verdict, like `adds`, since a retirement entry naming a key released builds do not know
+    /// would stop them reading the feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drops: Option<Retirement>,
+}
+
+/// From this entry on, `kid` is one of the feed's post-quantum keys. The entry also carries a
+/// verdict, and is signed by the new key and by the feed's keys as any entry is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Addition {
+    pub alg: String,
+    pub kid: String,
+    /// The DER SubjectPublicKeyInfo, base64url.
+    pub key: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +345,11 @@ struct VerifierClaims<'a> {
     /// The TLS key a machine behind the gateway binds in its own report; never pinned.
     #[serde(skip_serializing_if = "Option::is_none")]
     attested_tls_spki_sha256: Option<&'a str>,
+    /// The key of the client's connection to the gateway in an entry with route sections, which
+    /// only a route's section makes pinnable: builds that read one host per entry pin
+    /// `tls_spki_sha256`, so they find no machine to reach and refuse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection_spki_sha256: Option<&'a str>,
     checks: &'a [Check],
 }
 
@@ -248,6 +376,65 @@ struct GatewayScope<'a> {
     earlier_answers: &'a [u64],
     route: &'a [Check],
     not_reviewed: [&'a str; 4],
+}
+
+/// The gateway as one host, with a section per route through it.
+#[derive(Serialize)]
+struct RoutesScope<'a> {
+    host: &'a str,
+    connect: &'a str,
+    /// The submods: per route, the gateway machine that answered and each candidate it listed.
+    machines: usize,
+    routes: BTreeMap<String, Section<'a>>,
+    not_reviewed: [&'a str; 5],
+}
+
+/// One route's verdict: its status, from its answer and the machines it rests on.
+#[derive(Serialize)]
+struct Section<'a> {
+    model: &'a str,
+    ear_status: Tier,
+    fetched_at: u64,
+    /// The route's submods: the gateway machine first, then each candidate.
+    machines: Vec<String>,
+    earlier_answers: &'a [u64],
+    route: &'a [Check],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    neighbours: Vec<Neighbour>,
+}
+
+/// A service that a finding of a machine serving a route names, outside the route's own services
+/// as the machine's profile derives them; with no profile for the route's model, every service a
+/// finding names. It lowers the route only through that finding's status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Neighbour {
+    pub machine: String,
+    pub service: String,
+    pub check: String,
+    pub status: Status,
+}
+
+fn neighbours(model: &str, label: &str, machine: &Review) -> Vec<Neighbour> {
+    let own: Option<HashSet<&str>> = machine.profile.as_ref().map(|p| {
+        p.models
+            .iter()
+            .filter(|s| s.path.model == model)
+            .flat_map(|s| s.path.services.iter().map(String::as_str))
+            .collect()
+    });
+    machine
+        .checks
+        .iter()
+        .filter(|c| c.status != Status::Pass)
+        .flat_map(|c| c.services.iter().map(move |s| (c, s)))
+        .filter(|(_, s)| own.as_ref().is_none_or(|own| !own.contains(s.as_str())))
+        .map(|(c, s)| Neighbour {
+            machine: label.to_owned(),
+            service: s.clone(),
+            check: c.id.to_owned(),
+            status: c.status,
+        })
+        .collect()
 }
 
 /// Why a host's verdicts stop. Its last entry carries this, status `none` and no machine; a later
@@ -295,6 +482,8 @@ struct Verdict {
     exp: u64,
     submods: BTreeMap<String, MachineRef>,
     route: Vec<CheckRef>,
+    /// A gateway entry's routes, each with its section; empty in an entry for one host.
+    routes: BTreeMap<String, SectionRef>,
     ended: Option<Ended>,
     method_next: Option<MethodNext>,
 }
@@ -317,8 +506,10 @@ impl Head {
                     && ear_status.is_none()
                     && sr_scope.is_none()
                     && submods.is_empty()
-                    && sr_feed.corrects.is_none(),
-                "a retirement carries no verdict"
+                    && sr_feed.corrects.is_none()
+                    && sr_feed.adds.is_none()
+                    && sr_feed.drops.is_none(),
+                "a retirement carries no verdict and adds or drops no key"
             );
             return Ok((sr_feed, Body::Retire(retirement)));
         }
@@ -337,17 +528,55 @@ impl Head {
                     && sr_feed.corrects.is_none()),
             "an ended host's last entry has status none, reviews no machine and corrects nothing"
         );
+        sections(&scope, &submods)?;
         let verdict = Verdict {
             host: scope.host,
             status,
             exp,
             submods,
             route: scope.route,
+            routes: scope.routes,
             ended: scope.ended,
             method_next: scope.method_next,
         };
         Ok((sr_feed, Body::Verdict(verdict)))
     }
+}
+
+/// Route sections belong to the gateway's entry, each names its routes' machines, and every machine
+/// is in a section.
+fn sections(scope: &HostOnly, submods: &BTreeMap<String, MachineRef>) -> Result<()> {
+    if scope.routes.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        scope.host == gateway::HOST && scope.route.is_empty() && scope.ended.is_none(),
+        "only an entry for {} holds route sections",
+        gateway::HOST
+    );
+    let mut placed = HashSet::with_capacity(submods.len());
+    for (route, section) in &scope.routes {
+        let model = route
+            .strip_prefix(gateway::HOST)
+            .and_then(|r| r.strip_prefix('/'));
+        ensure!(
+            model.is_some_and(|m| !m.is_empty()),
+            "{route} is not a route through {}",
+            gateway::HOST
+        );
+        for machine in &section.machines {
+            ensure!(
+                submods.contains_key(machine),
+                "{route}'s section names {machine}, which the entry does not review"
+            );
+            placed.insert(machine.as_str());
+        }
+    }
+    ensure!(
+        placed.len() == submods.len(),
+        "every machine of an entry with route sections is in a section"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -356,9 +585,22 @@ struct HostOnly {
     #[serde(default)]
     route: Vec<CheckRef>,
     #[serde(default)]
+    routes: BTreeMap<String, SectionRef>,
+    #[serde(default)]
     ended: Option<Ended>,
     #[serde(default)]
     method_next: Option<MethodNext>,
+}
+
+/// A route's section in a gateway entry: what the route's verdict reads.
+#[derive(Debug, Deserialize)]
+struct SectionRef {
+    ear_status: Tier,
+    machines: Vec<String>,
+    #[serde(default)]
+    route: Vec<CheckRef>,
+    #[serde(default)]
+    neighbours: Vec<Neighbour>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -385,6 +627,8 @@ struct TlsOnly {
     tls_spki_sha256: Option<String>,
     #[serde(default)]
     attested_tls_spki_sha256: Option<String>,
+    #[serde(default)]
+    connection_spki_sha256: Option<String>,
     checks: Vec<CheckRef>,
 }
 
@@ -425,6 +669,7 @@ impl MachineRef {
         passed.then(|| ModelKey {
             key: key.to_ascii_lowercase(),
             status: self.ear_status,
+            instance_id: self.ear_attester_claims.instance_id.clone(),
         })
     }
 }
@@ -434,14 +679,17 @@ struct Stored {
     link: Link,
     body: Body,
     method: u32,
+    added: Option<pq::Public>,
 }
 
-/// A checked next entry: the key that signs it, its link, what it holds and the method it follows.
+/// A checked next entry: the key that signs it, its link, what it holds, the method it follows
+/// and the key it adds.
 struct Next<'a> {
     key: &'a Key,
     link: Link,
     body: Body,
     method: u32,
+    added: Option<pq::Public>,
 }
 
 /// Entries `000001.jwt`, `000002.jwt`, … from a directory, or as the mirror holds them; each verified on open.
@@ -450,6 +698,8 @@ pub struct Feed {
     keys: Keys,
     /// Retired key ids, with the entry that retired each.
     retired: HashMap<String, u64>,
+    /// Key ids added by entries, with the entry that added each; their keys join `keys`.
+    added: HashMap<String, u64>,
     entries: Vec<Stored>,
     /// The method of the latest entry, and the announced next one until it applies.
     method: u32,
@@ -472,7 +722,10 @@ pub struct Summary {
 
 #[derive(Debug, Serialize)]
 pub struct KeyState {
+    pub alg: &'static str,
     pub kid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<u64>,
     pub retired_by: Option<u64>,
 }
 
@@ -503,6 +756,9 @@ pub struct Current {
     /// Set when the host's last entry ended it: the expiry check, `drift` and the gate skip it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ended>,
+    /// For a route in a gateway entry, the services beside it that a finding names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub neighbours: Vec<Neighbour>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -548,24 +804,80 @@ pub struct OpenCheck {
     pub detail: String,
 }
 
-impl Verdict {
-    fn open(&self) -> Vec<OpenCheck> {
-        let machines = self.submods.iter().flat_map(|(label, m)| {
+/// Whether a feed name is a route through the gateway.
+fn is_route(name: &str) -> bool {
+    name.strip_prefix(gateway::HOST)
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+}
+
+/// The entry a host's current verdict comes from.
+struct Issued {
+    seq: u64,
+    method: u32,
+    exp: u64,
+    now: u64,
+}
+
+impl Issued {
+    /// A host's verdict from the machines and route checks it rests on.
+    fn current(
+        &self,
+        host: &str,
+        status: Tier,
+        machines: &[(&String, &MachineRef)],
+        route: &[CheckRef],
+        ended: Option<Ended>,
+    ) -> Current {
+        let pinned = |m: &MachineRef| {
+            let claims = &m.ear_verifier_claims;
+            claims
+                .tls_spki_sha256
+                .clone()
+                .or_else(|| claims.connection_spki_sha256.clone())
+        };
+        let checks = machines.iter().flat_map(|(label, m)| {
             m.ear_verifier_claims
                 .checks
                 .iter()
                 .map(move |c| (label.as_str(), c))
         });
-        machines
-            .chain(self.route.iter().map(|c| ("route", c)))
-            .filter(|(_, c)| c.status != Status::Pass)
-            .map(|(scope, c)| OpenCheck {
-                scope: scope.to_owned(),
-                id: c.id.clone(),
-                status: c.status,
-                detail: c.detail.clone(),
-            })
-            .collect()
+        Current {
+            host: host.to_owned(),
+            seq: self.seq,
+            method: self.method,
+            status,
+            exp: self.exp,
+            expired: self.exp <= self.now,
+            corrected_by: None,
+            tls_keys: machines.iter().filter_map(|(_, m)| pinned(m)).collect(),
+            model_keys: machines
+                .iter()
+                .filter_map(|(label, m)| m.model_key(label))
+                .collect(),
+            open: checks
+                .chain(route.iter().map(|c| ("route", c)))
+                .filter(|(_, c)| c.status != Status::Pass)
+                .map(|(scope, c)| OpenCheck {
+                    scope: scope.to_owned(),
+                    id: c.id.clone(),
+                    status: c.status,
+                    detail: c.detail.clone(),
+                })
+                .collect(),
+            machines: machines
+                .iter()
+                .map(|(label, m)| Reviewed {
+                    scope: (*label).clone(),
+                    instance_id: m.ear_attester_claims.instance_id.clone(),
+                    workload: m.ear_attester_claims.workload.clone(),
+                    boot: m.ear_attester_claims.boot.clone(),
+                    tls_key: pinned(m)
+                        .or_else(|| m.ear_verifier_claims.attested_tls_spki_sha256.clone()),
+                })
+                .collect(),
+            ended,
+            neighbours: Vec::new(),
+        }
     }
 }
 
@@ -575,6 +887,9 @@ pub struct ModelKey {
     pub key: String,
     /// The candidate's own status.
     pub status: Tier,
+    /// The candidate's instance, which NEAR's ephemeral mode gives a key of its own.
+    #[serde(skip)]
+    pub instance_id: Option<String>,
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -599,13 +914,13 @@ fn decode<T: for<'de> Deserialize<'de>>(part: &str) -> Result<T> {
     Ok(serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part)?)?)
 }
 
-/// The key id and claims of a signing input or entry.
-fn open_claims(header: &str, payload: &str) -> Result<(String, Head)> {
+/// The header and claims of a signing input or entry.
+fn open_claims(header: &str, payload: &str) -> Result<(Header, Head)> {
     let header: Header = decode(header).context("entry header")?;
     ensure!(header.alg == ALG, "algorithm {} is not {ALG}", header.alg);
     let head: Head = decode(payload).context("entry claims")?;
     ensure!(head.eat_profile == PROFILE, "profile {}", head.eat_profile);
-    Ok((header.kid, head))
+    Ok((header, head))
 }
 
 fn entry_path(dir: &Path, seq: u64, ext: &str) -> PathBuf {
@@ -656,6 +971,7 @@ impl Feed {
             dir,
             keys,
             retired: HashMap::new(),
+            added: HashMap::new(),
             entries: Vec::with_capacity(all.len()),
             method: 1,
             method_next: None,
@@ -679,14 +995,29 @@ impl Feed {
             signature.len() == 64 && signature[32..] <= HALF_N[..],
             "signature is not low-S, so the mirror would refuse it"
         );
-        let next = self.check_next(header, payload)?;
+        let next = self.check_next(header, payload, true)?;
         next.key
             .verify(format!("{header}.{payload}").as_bytes(), &signature)?;
+        if let Some(checkpoint) = self
+            .keys
+            .checkpoint
+            .as_ref()
+            .filter(|c| c.seq == next.link.seq)
+        {
+            let sha256 = sha256_hex(&jws);
+            ensure!(
+                sha256 == checkpoint.sha256,
+                "entry {} is not the checkpoint: its SHA-256 is {sha256}, not {}",
+                checkpoint.seq,
+                checkpoint.sha256
+            );
+        }
         Ok(Stored {
             jws,
             link: next.link,
             body: next.body,
             method: next.method,
+            added: next.added,
         })
     }
 
@@ -696,6 +1027,21 @@ impl Feed {
             Some(next) if iat >= next.from => next.version,
             _ => self.method,
         }
+    }
+
+    /// The method a draft issued at `now` follows: the one in force then, if this build knows it.
+    fn drafting(&self, now: u64) -> Result<u32> {
+        let method = self.method_at(now);
+        ensure!(
+            method <= METHOD,
+            "method {method} applies, and this build drafts by methods up to {METHOD}; use a release that knows it"
+        );
+        Ok(method)
+    }
+
+    /// Whether a gateway entry drafted at `now` holds a section per route.
+    pub fn sections(&self, now: u64) -> bool {
+        self.method_at(now) >= ROUTES_METHOD
     }
 
     /// An entry names the method that applies at its time, and announces a later one far enough ahead.
@@ -727,17 +1073,23 @@ impl Feed {
         Ok(())
     }
 
-    /// The signer and contents of a signing input, checked as the feed's next entry.
-    fn check_next(&self, header: &str, payload: &str) -> Result<Next<'_>> {
-        let (kid, head) = open_claims(header, payload)?;
+    /// The signer and contents of a signing input, checked as the feed's next entry; a draft
+    /// (`complete` false) may still lack its post-quantum signatures.
+    fn check_next(&self, header: &str, payload: &str, complete: bool) -> Result<Next<'_>> {
+        let (header, head) = open_claims(header, payload)?;
+        let kid = header.kid;
         let key = self.signer(&kid)?;
         let (named, iat) = (head.sr_method.unwrap_or(1), head.iat);
         let (link, body) = head.split()?;
-        let announced = match &body {
-            Body::Verdict(v) => v.method_next.as_ref(),
-            Body::Retire(_) => None,
+        let (announced, sectioned) = match &body {
+            Body::Verdict(v) => (v.method_next.as_ref(), !v.routes.is_empty()),
+            Body::Retire(_) => (None, false),
         };
         self.check_method(named, iat, announced)?;
+        ensure!(
+            !sectioned || named >= ROUTES_METHOD,
+            "route sections follow method {ROUTES_METHOD}, and the entry follows method {named}"
+        );
         let (seq, prev) = self.link_after();
         ensure!(
             (link.seq, &link.prev) == (seq, &prev),
@@ -745,8 +1097,29 @@ impl Feed {
             link.seq,
             seq - 1
         );
+        if !self.keys.pq.is_empty() && !self.keys.after_checkpoint(seq) {
+            ensure!(
+                header.sr_sigs.is_empty() && link.drops.is_none(),
+                "entry {seq} is at or before the checkpoint, so it carries no post-quantum signature and drops no key"
+            );
+        }
+        let added = match &link.adds {
+            Some(adds) if !self.keys.pq.is_empty() => Some(self.addition(adds, seq)?),
+            _ => None,
+        };
+        let mut signers =
+            self.cosigners(&header.sr_sigs, payload, seq, complete, added.as_ref())?;
+        signers.push(kid);
+        if let Some(drops) = link.drops.as_ref().filter(|_| !self.keys.pq.is_empty()) {
+            ensure!(
+                !drops.reason.trim().is_empty(),
+                "drops key {} without a reason",
+                drops.kid
+            );
+            self.retirable(&drops.kid, &signers, seq, true)?;
+        }
         match (&body, &link.corrects) {
-            (Body::Retire(r), _) => self.retirable(&r.kid, &kid)?,
+            (Body::Retire(r), _) => self.retirable(&r.kid, &signers, seq, false)?,
             (Body::Verdict(v), Some(c)) => {
                 ensure!(c.seq < seq, "entry {seq} corrects a later entry");
                 let target = self.verdict_at(c.seq)?;
@@ -767,7 +1140,52 @@ impl Feed {
             link,
             body,
             method: named,
+            added,
         })
+    }
+
+    /// The key an entry adds: a post-quantum key not yet the feed's, after the checkpoint.
+    fn addition(&self, adds: &Addition, seq: u64) -> Result<pq::Public> {
+        let alg = pq::Alg::of(&adds.alg).with_context(|| {
+            format!(
+                "adds a {} key; only {} and {} keys are added, since the locked mirror takes its pinned P-256 keys only",
+                adds.alg,
+                pq::Alg::MlDsa.name(),
+                pq::Alg::SlhDsa.name()
+            )
+        })?;
+        ensure!(
+            self.keys.after_checkpoint(seq),
+            "entry {seq} adds a key at or before the checkpoint"
+        );
+        let der = URL_SAFE_NO_PAD
+            .decode(&adds.key)
+            .context("the added key is not base64url")?;
+        let key = pq::Public::from_der(&der)?;
+        ensure!(
+            (key.alg, &key.kid) == (alg, &adds.kid),
+            "adds {} key {}, but the key given is {} key {}",
+            alg.name(),
+            adds.kid,
+            key.alg.name(),
+            key.kid
+        );
+        ensure!(
+            self.keys.get(&key.kid).is_none() && self.keys.get_pq(&key.kid).is_none(),
+            "key {} is already one of the feed's keys",
+            key.kid
+        );
+        ensure!(
+            self.keys.pq.iter().filter(|k| k.alg == alg).count() < MAX_PQ,
+            "the feed has held {MAX_PQ} {} keys, as many as the second mirror takes",
+            alg.name()
+        );
+        ensure!(
+            !adds.reason.trim().is_empty(),
+            "adds key {} without a reason",
+            key.kid
+        );
+        Ok(key)
     }
 
     fn signer(&self, kid: &str) -> Result<&Key> {
@@ -781,20 +1199,150 @@ impl Feed {
         Ok(key)
     }
 
-    /// A key may be retired by another of the feed's keys, once, so one key always remains.
-    fn retirable(&self, kid: &str, signer: &str) -> Result<()> {
+    /// Whether entry `seq` needs a signature of type `alg` by one of the feed's keys: ML-DSA-65
+    /// after the checkpoint, SLH-DSA-SHA2-128s too once the feed holds such a key not dropped.
+    fn requires(&self, alg: pq::Alg, seq: u64) -> bool {
+        self.keys.after_checkpoint(seq)
+            && (alg == pq::Alg::MlDsa
+                || self
+                    .keys
+                    .pq
+                    .iter()
+                    .any(|k| k.alg == alg && !self.retired.contains_key(&k.kid)))
+    }
+
+    /// The feed's post-quantum keys whose signatures an entry carries, each verified over its
+    /// payload; a complete entry needs one of each type `requires`, and an entry adding a key also
+    /// its signature, which does not count as the feed's. A build given no post-quantum key checks
+    /// P-256 alone, as released builds do.
+    fn cosigners(
+        &self,
+        sigs: &[Cosignature],
+        payload: &str,
+        seq: u64,
+        complete: bool,
+        adding: Option<&pq::Public>,
+    ) -> Result<Vec<String>> {
+        if self.keys.pq.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut kids: Vec<String> = Vec::with_capacity(sigs.len());
+        let mut signed = Vec::with_capacity(pq::Alg::ALL.len());
+        let mut by_added = false;
+        for cosig in sigs {
+            let alg = pq::Alg::of(&cosig.alg).with_context(|| {
+                format!(
+                    "signature type {} is neither {} nor {}",
+                    cosig.alg,
+                    pq::Alg::MlDsa.name(),
+                    pq::Alg::SlhDsa.name()
+                )
+            })?;
+            let signature = URL_SAFE_NO_PAD
+                .decode(&cosig.sig)
+                .with_context(|| format!("the {} signature is not base64url", alg.name()))?;
+            let key = match adding.filter(|k| k.kid == cosig.kid) {
+                Some(added) => {
+                    ensure!(!by_added, "key {} signs twice", cosig.kid);
+                    by_added = true;
+                    added
+                }
+                None => {
+                    let key = self.keys.get_pq(&cosig.kid).with_context(|| {
+                        format!("signed by key {}, not one of the feed's keys", cosig.kid)
+                    })?;
+                    if let Some(by) = self.retired.get(&cosig.kid) {
+                        bail!("signed by key {}, retired by entry {by}", cosig.kid);
+                    }
+                    ensure!(!kids.contains(&cosig.kid), "key {} signs twice", cosig.kid);
+                    kids.push(cosig.kid.clone());
+                    signed.push(alg);
+                    key
+                }
+            };
+            ensure!(
+                key.alg == alg,
+                "key {} is an {} key, but its signature says {}",
+                key.kid,
+                key.alg.name(),
+                alg.name()
+            );
+            key.verify(payload, &signature)?;
+        }
+        if let (Some(checkpoint), true) = (&self.keys.checkpoint, complete) {
+            let missing = pq::Alg::ALL
+                .into_iter()
+                .find(|alg| !signed.contains(alg) && self.requires(*alg, seq));
+            if let Some(alg) = missing {
+                bail!(
+                    "entry {seq} comes after checkpoint entry {}, so it needs an {} signature by one of the feed's keys (watcher pq sign)",
+                    checkpoint.seq,
+                    alg.name()
+                );
+            }
+        }
+        if let Some(added) = adding {
+            ensure!(
+                !complete || by_added,
+                "entry {seq} adds key {}, which must sign it too",
+                added.kid
+            );
+        }
+        Ok(kids)
+    }
+
+    /// A key may be retired once, by the entry's other signers, if a key of its type remains
+    /// wherever that type is required: a P-256 key by a retirement entry, which released builds
+    /// read, a post-quantum key by a verdict entry that drops it, whose verdict they read instead.
+    fn retirable(&self, kid: &str, signers: &[String], seq: u64, dropped: bool) -> Result<()> {
+        let p256 = self.keys.get(kid).is_some();
+        let alg = self.keys.get_pq(kid).map(|k| k.alg);
+        match (dropped, p256, alg) {
+            (false, true, _) | (true, false, Some(_)) => {}
+            (false, false, Some(alg)) => bail!(
+                "retires {} key {kid}; a verdict entry drops it (--drop-key), so released builds keep reading the feed",
+                alg.name()
+            ),
+            (true, true, _) => {
+                bail!("drops P-256 key {kid}; its own entry retires it (watcher retire)")
+            }
+            _ => bail!(
+                "{} key {kid}, not one of the feed's keys",
+                if dropped { "drops" } else { "retires" }
+            ),
+        }
         ensure!(
-            self.keys.get(kid).is_some(),
-            "retires key {kid}, not one of the feed's keys"
+            !signers.iter().any(|s| s == kid),
+            "a key cannot retire itself"
         );
-        ensure!(kid != signer, "a key cannot retire itself");
         if let Some(seq) = self.retired.get(kid) {
             bail!("key {kid} was already retired by entry {seq}");
         }
+        let alive = |other: &String| other != kid && !self.retired.contains_key(other);
+        let (left, required, name) = match alg {
+            Some(alg) if !p256 => (
+                self.keys
+                    .pq
+                    .iter()
+                    .filter(|k| k.alg == alg && alive(&k.kid))
+                    .count(),
+                self.requires(alg, seq),
+                alg.name(),
+            ),
+            _ => (
+                self.keys.p256.iter().filter(|k| alive(&k.kid)).count(),
+                true,
+                "P-256",
+            ),
+        };
+        ensure!(
+            left > 0 || !required,
+            "retiring key {kid} would leave no {name} key"
+        );
         Ok(())
     }
 
-    fn push(&mut self, stored: Stored) {
+    fn push(&mut self, mut stored: Stored) {
         if stored.method != self.method {
             self.method = stored.method;
             self.method_next = None;
@@ -808,6 +1356,18 @@ impl Feed {
                     self.method_next = Some(next.clone());
                 }
             }
+        }
+        if let Some(key) = stored.added.take() {
+            self.added.insert(key.kid.clone(), stored.link.seq);
+            self.keys.pq.push(key);
+        }
+        if let Some(drops) = stored
+            .link
+            .drops
+            .as_ref()
+            .filter(|_| !self.keys.pq.is_empty())
+        {
+            self.retired.insert(drops.kid.clone(), stored.link.seq);
         }
         self.entries.push(stored);
     }
@@ -826,14 +1386,44 @@ impl Feed {
     /// The key that signs the next draft: the first given that is not retired and not `retiring`.
     fn next_signer(&self, retiring: Option<&str>) -> Result<&Key> {
         self.keys
-            .0
+            .p256
             .iter()
             .find(|k| !self.retired.contains_key(&k.kid) && Some(k.kid.as_str()) != retiring)
             .context("no feed key left to sign with")
     }
 
+    /// For each post-quantum type entry `seq` needs, the keys that may sign it: those not retired
+    /// and not `retiring`.
+    fn next_cosigners(&self, seq: u64, retiring: Option<&str>) -> Vec<(pq::Alg, Vec<String>)> {
+        pq::Alg::ALL
+            .into_iter()
+            .filter(|alg| self.requires(*alg, seq))
+            .map(|alg| {
+                let kids = self
+                    .keys
+                    .pq
+                    .iter()
+                    .filter(|k| {
+                        k.alg == alg
+                            && !self.retired.contains_key(&k.kid)
+                            && Some(k.kid.as_str()) != retiring
+                    })
+                    .map(|k| k.kid.clone())
+                    .collect();
+                (alg, kids)
+            })
+            .collect()
+    }
+
+    /// The keys this feed was given, without those its entries added.
     pub fn kids(&self) -> Vec<String> {
-        self.keys.kids()
+        let mut kids = self.keys.kids();
+        kids.retain(|kid| !self.added.contains_key(kid));
+        kids
+    }
+
+    pub fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.keys.checkpoint()
     }
 
     fn dir(&self) -> Result<&Path> {
@@ -856,6 +1446,8 @@ impl Feed {
             prev,
             corrects: None,
             retires: None,
+            adds: None,
+            drops: None,
         }
     }
 
@@ -896,6 +1488,7 @@ impl Feed {
                     fetched_at: bundle.fetched_at,
                     tls_spki_sha256: Some(tls),
                     attested_tls_spki_sha256: None,
+                    connection_spki_sha256: None,
                     checks: &review.checks,
                 },
             };
@@ -915,7 +1508,7 @@ impl Feed {
             ear_status: Tier::worst(reviewed.iter().map(|(_, r)| r.tier)),
             submods,
             sr_feed: self.next_link(),
-            sr_method: METHOD,
+            sr_method: self.drafting(now)?,
             sr_scope: Scope {
                 host: &sweep.host,
                 sweeps,
@@ -930,20 +1523,17 @@ impl Feed {
     /// EAR claims for one gateway answer: a submod for the gateway machine, whose TLS key the gate
     /// may pin, and one per candidate, whose attested key is only recorded.
     pub fn gateway_verdict(&self, review: &gateway::Review, now: u64) -> Result<Value> {
+        let method = self.drafting(now)?;
+        ensure!(
+            method < ROUTES_METHOD,
+            "method {method} applies, so a gateway entry holds a section per route"
+        );
         let exp = review.fetched_at + LIFETIME_SECS;
         ensure!(exp > now, "evidence is older than {LIFETIME_SECS} seconds");
         ensure!(
             review.fetched_at.saturating_add(MAX_AGE_SECS) > now,
             "the gateway answer was fetched {MAX_AGE_SECS} seconds ago or earlier"
         );
-        let label = |role: &str, machine: &Review, key: Option<&str>| {
-            let key = key.unwrap_or("none");
-            format!(
-                "{role}/{}/{}",
-                machine.facts.instance_id,
-                key.get(..16).unwrap_or(key)
-            )
-        };
         let mut submods = BTreeMap::new();
         submods.insert(
             label("gateway", &review.gateway, Some(&review.peer_spki_sha256)),
@@ -969,7 +1559,7 @@ impl Feed {
             ear_status: review.tier,
             submods,
             sr_feed: self.next_link(),
-            sr_method: METHOD,
+            sr_method: method,
             sr_scope: GatewayScope {
                 host: format!("{}/{}", review.host, review.model),
                 connect: &review.host,
@@ -983,6 +1573,99 @@ impl Feed {
         Ok(serde_json::to_value(ear)?)
     }
 
+    /// EAR claims for one gateway answer per route: the gateway as the host, a section per route
+    /// with its status, and a submod for each machine of each route's answer. A machine serving
+    /// several routes has a submod per route, since each model's report carries its own quote.
+    pub fn routes_verdict(&self, reviews: &[gateway::Review], now: u64) -> Result<Value> {
+        let method = self.drafting(now)?;
+        ensure!(
+            method >= ROUTES_METHOD,
+            "a section per route follows method {ROUTES_METHOD}, and method {method} applies; draft one route per entry"
+        );
+        let oldest = reviews
+            .iter()
+            .map(|r| r.fetched_at)
+            .min()
+            .context("no route reviewed")?;
+        let exp = oldest + LIFETIME_SECS;
+        ensure!(exp > now, "evidence is older than {LIFETIME_SECS} seconds");
+        let (mut submods, mut routes) = (BTreeMap::new(), BTreeMap::new());
+        for review in reviews {
+            ensure!(
+                review.host == gateway::HOST,
+                "an answer is from {}, not {}",
+                review.host,
+                gateway::HOST
+            );
+            ensure!(
+                review.fetched_at.saturating_add(MAX_AGE_SECS) > now,
+                "the answer for {} was fetched {MAX_AGE_SECS} seconds ago or earlier",
+                review.model
+            );
+            let mut answered = routed(review, &review.gateway, true);
+            let claims = &mut answered.ear_verifier_claims;
+            claims.connection_spki_sha256 = claims.tls_spki_sha256.take();
+            let gateway = (
+                label("gateway", &review.gateway, Some(&review.peer_spki_sha256)),
+                answered,
+            );
+            let candidates = review.candidates.iter().map(|c| {
+                let key = c.facts.tls_key.as_deref();
+                (label("candidate", c, key), routed(review, c, false))
+            });
+            let mut machines = Vec::with_capacity(1 + review.candidates.len());
+            for (name, appraisal) in std::iter::once(gateway).chain(candidates) {
+                let name = format!("{name}/{}", review.model);
+                ensure!(
+                    submods.insert(name.clone(), appraisal).is_none(),
+                    "machine {name} reviewed twice"
+                );
+                machines.push(name);
+            }
+            let neighbours = review
+                .candidates
+                .iter()
+                .zip(&machines[1..])
+                .flat_map(|(c, name)| neighbours(&review.model, name, c))
+                .collect();
+            let section = Section {
+                model: &review.model,
+                ear_status: review.tier,
+                fetched_at: review.fetched_at,
+                machines,
+                earlier_answers: &review.earlier,
+                route: &review.route,
+                neighbours,
+            };
+            let route = format!("{}/{}", review.host, review.model);
+            ensure!(
+                routes.insert(route.clone(), section).is_none(),
+                "route {route} reviewed twice"
+            );
+        }
+        let ear = Ear {
+            eat_profile: PROFILE,
+            iat: now,
+            exp,
+            ear_verifier_id: VerifierId {
+                developer: DEVELOPER,
+                build: BUILD,
+            },
+            ear_status: Tier::worst(reviews.iter().map(|r| r.tier)),
+            sr_feed: self.next_link(),
+            sr_method: method,
+            sr_scope: RoutesScope {
+                host: gateway::HOST,
+                connect: gateway::HOST,
+                machines: submods.len(),
+                routes,
+                not_reviewed: ROUTES_NOT_REVIEWED,
+            },
+            submods,
+        };
+        Ok(serde_json::to_value(ear)?)
+    }
+
     /// Restates entry `seq` with `status` for it and every machine in it; it keeps the entry's expiry.
     pub fn correction(&self, seq: u64, status: Tier, reason: &str, now: u64) -> Result<Value> {
         self.verdict_at(seq)?;
@@ -991,14 +1674,20 @@ impl Feed {
         let (_, payload, _) = parts(&target.jws)?;
         let mut claims: Value = decode(payload)?;
         let status = serde_json::to_value(status)?;
-        if let Some(submods) = claims["submods"].as_object_mut() {
-            for appraisal in submods.values_mut() {
-                appraisal["ear_status"] = status.clone();
+        let restate = |parts: Option<&mut serde_json::Map<String, Value>>| {
+            for part in parts.into_iter().flat_map(|p| p.values_mut()) {
+                part["ear_status"] = status.clone();
             }
-        }
+        };
+        restate(claims["submods"].as_object_mut());
+        restate(
+            claims["sr_scope"]
+                .get_mut("routes")
+                .and_then(Value::as_object_mut),
+        );
         claims["ear_status"] = status;
         claims["iat"] = now.into();
-        claims["sr_method"] = METHOD.into();
+        claims["sr_method"] = self.drafting(now)?.into();
         if let Some(scope) = claims["sr_scope"].as_object_mut() {
             scope.remove("method_next");
         }
@@ -1029,7 +1718,7 @@ impl Feed {
                 }),
                 ..self.next_link()
             },
-            sr_method: METHOD,
+            sr_method: self.drafting(now)?,
         };
         Ok(serde_json::to_value(ear)?)
     }
@@ -1064,7 +1753,7 @@ impl Feed {
             ear_status: Tier::None,
             submods: BTreeMap::new(),
             sr_feed: self.next_link(),
-            sr_method: METHOD,
+            sr_method: self.drafting(now)?,
             sr_scope: EndScope { host, ended },
         };
         Ok(serde_json::to_value(ear)?)
@@ -1080,6 +1769,44 @@ impl Feed {
         Ok(())
     }
 
+    /// Adds to a verdict draft's claims a post-quantum key that joins the feed with this entry;
+    /// `write_draft` checks it, and the new key signs the draft beside the feed's keys.
+    pub fn add_key(claims: &mut Value, key: &pq::Public, reason: &str) -> Result<()> {
+        ensure!(
+            claims.get("sr_scope").is_some(),
+            "only a verdict entry adds a key"
+        );
+        let link = claims["sr_feed"]
+            .as_object_mut()
+            .context("the draft has no sr_feed")?;
+        let adds = Addition {
+            alg: key.alg.name().into(),
+            kid: key.kid.clone(),
+            key: URL_SAFE_NO_PAD.encode(key.der()),
+            reason: reason.to_owned(),
+        };
+        link.insert("adds".into(), serde_json::to_value(adds)?);
+        Ok(())
+    }
+
+    /// Adds to a verdict draft's claims a post-quantum key that stops signing with this entry,
+    /// which another of the feed's keys of its type signs.
+    pub fn drop_key(claims: &mut Value, kid: &str, reason: &str) -> Result<()> {
+        ensure!(
+            claims.get("sr_scope").is_some(),
+            "only a verdict entry drops a key"
+        );
+        let link = claims["sr_feed"]
+            .as_object_mut()
+            .context("the draft has no sr_feed")?;
+        let drops = Retirement {
+            kid: kid.to_owned(),
+            reason: reason.to_owned(),
+        };
+        link.insert("drops".into(), serde_json::to_value(drops)?);
+        Ok(())
+    }
+
     /// Writes the unsigned signing input `BASE64URL(header).BASE64URL(claims)` for the user to sign,
     /// naming the key that must sign it.
     pub fn write_draft(&self, claims: &Value) -> Result<Drafted> {
@@ -1089,17 +1816,24 @@ impl Feed {
             alg: ALG.into(),
             typ: "JWT".into(),
             kid: kid.clone(),
+            sr_sigs: Vec::new(),
         };
         let (header, payload) = (b64_json(&header)?, b64_json(claims)?);
         let next = self
-            .check_next(&header, &payload)
+            .check_next(&header, &payload, false)
             .context("the draft is not a valid next entry")?;
         let dir = self.dir()?;
         std::fs::create_dir_all(dir)?;
         let path = entry_path(dir, next.link.seq, "draft");
         std::fs::write(&path, format!("{header}.{payload}"))
             .with_context(|| format!("writing {}", path.display()))?;
-        Ok(Drafted { path, kid })
+        let dropping = claims["sr_feed"]["drops"]["kid"].as_str();
+        Ok(Drafted {
+            path,
+            kid,
+            cosigners: self.next_cosigners(next.link.seq, dropping),
+            adding: next.added.map(|k| k.kid),
+        })
     }
 
     /// Joins a draft and the YubiKey's signature (DER or raw r‖s) into the next entry, once both verify.
@@ -1109,7 +1843,7 @@ impl Feed {
         let (header, payload, rest) = parts(input.trim())?;
         ensure!(rest.is_none(), "the draft is already signed");
         let Next { key, link, .. } = self
-            .check_next(header, payload)
+            .check_next(header, payload, true)
             .with_context(|| format!("draft {}", draft.display()))?;
         let raw =
             std::fs::read(signature).with_context(|| format!("reading {}", signature.display()))?;
@@ -1118,7 +1852,18 @@ impl Feed {
             _ => der_to_fixed(&raw)?,
         });
         let signing_input = format!("{header}.{payload}");
-        key.verify(signing_input.as_bytes(), &fixed)?;
+        let verified = key.verify(signing_input.as_bytes(), &fixed);
+        if self.keys.after_checkpoint(link.seq) {
+            verified.with_context(|| {
+                format!(
+                    "was {} signed on the YubiKey before its last `watcher pq sign`? \
+                     The YubiKey signs the draft last",
+                    draft.display()
+                )
+            })?;
+        } else {
+            verified?;
+        }
         let jws = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(fixed));
         let path = entry_path(self.dir()?, link.seq, "jwt");
         std::fs::OpenOptions::new()
@@ -1141,7 +1886,7 @@ impl Feed {
 
     pub fn summary(&self, now: u64) -> Summary {
         let mut current: BTreeMap<&str, Current> = BTreeMap::new();
-        let mut host_of: HashMap<u64, &str> = HashMap::with_capacity(self.entries.len());
+        let mut names_of: HashMap<u64, Vec<&str>> = HashMap::with_capacity(self.entries.len());
         for Stored {
             link, body, method, ..
         } in &self.entries
@@ -1149,55 +1894,59 @@ impl Feed {
             let Body::Verdict(v) = body else {
                 continue;
             };
-            let host = v.host.as_str();
-            host_of.insert(link.seq, host);
-            let Some(c) = &link.corrects else {
-                current.insert(
-                    host,
-                    Current {
-                        host: host.to_owned(),
-                        seq: link.seq,
-                        method: *method,
-                        status: v.status,
-                        exp: v.exp,
-                        expired: v.exp <= now,
-                        corrected_by: None,
-                        tls_keys: v
-                            .submods
-                            .values()
-                            .filter_map(|m| m.ear_verifier_claims.tls_spki_sha256.clone())
-                            .collect(),
-                        model_keys: v
-                            .submods
-                            .iter()
-                            .filter_map(|(label, m)| m.model_key(label))
-                            .collect(),
-                        open: v.open(),
-                        machines: v
-                            .submods
-                            .iter()
-                            .map(|(label, m)| Reviewed {
-                                scope: label.clone(),
-                                instance_id: m.ear_attester_claims.instance_id.clone(),
-                                workload: m.ear_attester_claims.workload.clone(),
-                                boot: m.ear_attester_claims.boot.clone(),
-                                tls_key: m.ear_verifier_claims.tls_spki_sha256.clone().or_else(
-                                    || m.ear_verifier_claims.attested_tls_spki_sha256.clone(),
-                                ),
-                            })
-                            .collect(),
-                        ended: v.ended.clone(),
-                    },
-                );
-                continue;
+            let at = Issued {
+                seq: link.seq,
+                method: *method,
+                exp: v.exp,
+                now,
             };
-            let Some(entry) = host_of.get(&c.seq).and_then(|h| current.get_mut(h)) else {
+            if let Some(c) = &link.corrects {
+                for name in names_of.get(&c.seq).into_iter().flatten() {
+                    let Some(entry) = current.get_mut(name) else {
+                        continue;
+                    };
+                    if entry.seq == c.seq {
+                        entry.status = v.routes.get(&entry.host).map_or(v.status, |s| s.ear_status);
+                        entry.corrected_by = Some(link.seq);
+                    }
+                }
                 continue;
-            };
-            if entry.seq == c.seq {
-                entry.status = v.status;
-                entry.corrected_by = Some(link.seq);
             }
+            if v.host != gateway::HOST {
+                let machines: Vec<_> = v.submods.iter().collect();
+                let verdict = at.current(&v.host, v.status, &machines, &v.route, v.ended.clone());
+                current.insert(&v.host, verdict);
+                names_of.insert(link.seq, vec![&v.host]);
+                continue;
+            }
+            let dropped = current
+                .keys()
+                .copied()
+                .filter(|name| is_route(name) && !v.routes.contains_key(*name))
+                .collect::<Vec<_>>();
+            let ended = v.ended.clone().unwrap_or_else(|| Ended {
+                reason: format!("entry {} reviews the gateway without this route", link.seq),
+                successor: None,
+            });
+            for name in dropped {
+                current.insert(
+                    name,
+                    at.current(name, Tier::None, &[], &[], Some(ended.clone())),
+                );
+            }
+            for (route, section) in &v.routes {
+                let machines: Vec<_> = section
+                    .machines
+                    .iter()
+                    .filter_map(|m| v.submods.get_key_value(m))
+                    .collect();
+                let verdict = Current {
+                    neighbours: section.neighbours.clone(),
+                    ..at.current(route, section.ear_status, &machines, &section.route, None)
+                };
+                current.insert(route, verdict);
+            }
+            names_of.insert(link.seq, v.routes.keys().map(String::as_str).collect());
         }
         Summary {
             entries: self.entries.len(),
@@ -1207,11 +1956,15 @@ impl Feed {
             }),
             keys: self
                 .keys
-                .0
+                .p256
                 .iter()
-                .map(|k| KeyState {
-                    kid: k.kid.clone(),
-                    retired_by: self.retired.get(&k.kid).copied(),
+                .map(|k| (ALG, &k.kid))
+                .chain(self.keys.pq.iter().map(|k| (k.alg.name(), &k.kid)))
+                .map(|(alg, kid)| KeyState {
+                    alg,
+                    kid: kid.clone(),
+                    added_by: self.added.get(kid).copied(),
+                    retired_by: self.retired.get(kid).copied(),
                 })
                 .collect(),
             method: self.method,
@@ -1221,10 +1974,86 @@ impl Feed {
     }
 }
 
-/// A draft on disk, and the key whose YubiKey must sign it.
+/// What a draft says, as `watcher pq sign` shows it before signing.
+pub struct Described {
+    pub seq: u64,
+    /// None for a retirement, which carries no verdict.
+    pub status: Option<Tier>,
+    pub host: Option<String>,
+    pub adds: Option<String>,
+    pub drops: Option<String>,
+}
+
+/// An unsigned draft's header and claims, as text and parsed.
+fn read_draft(draft: &Path) -> Result<(String, Header, Head)> {
+    let input =
+        std::fs::read_to_string(draft).with_context(|| format!("reading {}", draft.display()))?;
+    let (header, payload, rest) = parts(input.trim())?;
+    ensure!(
+        rest.is_none(),
+        "the draft is already signed by the YubiKey; sign with the post-quantum keys first"
+    );
+    let (header, head) = open_claims(header, payload)?;
+    Ok((payload.to_owned(), header, head))
+}
+
+pub fn describe(draft: &Path) -> Result<Described> {
+    let (_, _, head) = read_draft(draft)?;
+    Ok(Described {
+        seq: head.sr_feed.seq,
+        status: head.ear_status,
+        host: head.sr_scope.map(|s| s.host),
+        adds: head.sr_feed.adds.map(|a| a.kid),
+        drops: head.sr_feed.drops.map(|d| d.kid),
+    })
+}
+
+/// Adds a post-quantum signature over a draft's payload to its header, in place, replacing an
+/// earlier one by the same key; the YubiKey then signs the changed draft. Needs no feed, so it
+/// runs wherever the key file is. Returns the key the draft adds if it has not signed yet.
+pub fn cosign(draft: &Path, secret: &pq::Secret) -> Result<Option<String>> {
+    let (payload, mut header, head) = read_draft(draft)?;
+    let (kid, alg) = (&secret.public().kid, secret.public().alg);
+    if let Some(drops) = &head.sr_feed.drops {
+        ensure!(
+            drops.kid != *kid,
+            "entry {} drops key {kid}, so another of the feed's {} keys signs it",
+            head.sr_feed.seq,
+            alg.name()
+        );
+    }
+    header.sr_sigs.retain(|s| s.kid != *kid);
+    header.sr_sigs.push(Cosignature {
+        alg: alg.name().into(),
+        kid: kid.clone(),
+        sig: URL_SAFE_NO_PAD.encode(secret.sign(&payload)?),
+    });
+    let partial = draft.with_extension("draft.partial");
+    std::fs::write(&partial, format!("{}.{payload}", b64_json(&header)?))
+        .with_context(|| format!("writing {}", partial.display()))?;
+    std::fs::rename(&partial, draft).with_context(|| format!("replacing {}", draft.display()))?;
+    let unsigned = |a: &Addition| header.sr_sigs.iter().all(|s| s.kid != a.kid);
+    Ok(head.sr_feed.adds.filter(unsigned).map(|a| a.kid))
+}
+
+/// A draft on disk, the key whose YubiKey must sign it, and for each post-quantum type it needs
+/// the keys of which one signs it first.
 pub struct Drafted {
+    pub cosigners: Vec<(pq::Alg, Vec<String>)>,
+    /// The post-quantum key the draft adds, which signs it too.
+    pub adding: Option<String>,
     pub path: PathBuf,
     pub kid: String,
+}
+
+/// A gateway answer's machine as a submod: its role, instance and the start of its TLS key.
+fn label(role: &str, machine: &Review, key: Option<&str>) -> String {
+    let key = key.unwrap_or("none");
+    format!(
+        "{role}/{}/{}",
+        machine.facts.instance_id,
+        key.get(..16).unwrap_or(key)
+    )
 }
 
 /// One machine of a gateway answer; only the gateway's key is on the client's connection.
@@ -1243,6 +2072,7 @@ fn routed<'a>(review: &'a gateway::Review, machine: &'a Review, pinned: bool) ->
             fetched_at: review.fetched_at,
             tls_spki_sha256: key.filter(|_| pinned),
             attested_tls_spki_sha256: key.filter(|_| !pinned),
+            connection_spki_sha256: None,
             checks: &machine.checks,
         },
     }
@@ -1338,6 +2168,7 @@ mod tests {
                 key_provider_id: None,
                 workload: Some(sample_workload()),
             },
+            profile: None,
             checks: vec![Check::new(
                 2,
                 "quote_signature",
@@ -1486,6 +2317,341 @@ mod tests {
         }
     }
 
+    fn route_review(model: &str, fetched_at: u64) -> gateway::Review {
+        gateway::Review {
+            model: model.into(),
+            ..gateway_review(fetched_at)
+        }
+    }
+
+    /// Announces method 2 and returns when it applies.
+    fn switched(f: &Fixture) -> u64 {
+        let from = f.now + ANNOUNCE_SECS;
+        let mut claims = f.verdict();
+        Feed::announce(&mut claims, &method_2(from)).unwrap();
+        f.append(&claims);
+        from
+    }
+
+    #[test]
+    #[ignore = "this release drafts by method 1"]
+    fn route_sections_wait_for_method_2() {
+        let f = Fixture::new("routes-early");
+        let early = f
+            .feed()
+            .unwrap()
+            .routes_verdict(&[gateway_review(f.now - 60)], f.now);
+        assert!(error(early).contains("follows method 2, and method 1 applies"));
+        let from = switched(&f);
+        let late = f
+            .feed()
+            .unwrap()
+            .gateway_verdict(&gateway_review(from), from + 60);
+        assert!(error(late).contains("holds a section per route"));
+    }
+
+    #[test]
+    #[ignore = "this release drafts by method 1"]
+    fn a_routes_entry_has_a_section_per_route_and_nothing_older_builds_pin() {
+        let f = Fixture::new("routes");
+        let from = switched(&f);
+        let mut deepseek = route_review("deepseek-ai/DeepSeek-V4.1-Flash-1017", from);
+        deepseek.tier = Tier::Contraindicated;
+        let reviews = [gateway_review(from), deepseek];
+        let feed = f.feed().unwrap();
+        let claims = feed.routes_verdict(&reviews, from + 60).unwrap();
+        assert_eq!(claims["sr_method"], 2);
+        assert_eq!(claims["sr_scope"]["host"], "cloud-api.near.ai");
+        assert_eq!(claims["ear_status"], "contraindicated");
+        let submods = claims["submods"].as_object().unwrap();
+        assert_eq!(
+            submods.len(),
+            6,
+            "per route its gateway machine and two candidates, the same machines in both"
+        );
+        assert_eq!(claims["sr_scope"]["machines"], 6);
+        assert!(
+            submods
+                .values()
+                .all(|m| m["ear_verifier_claims"].get("tls_spki_sha256").is_none()),
+            "no key a build reading one host per entry would pin"
+        );
+        let routes = claims["sr_scope"]["routes"].as_object().unwrap();
+        let glm = &routes["cloud-api.near.ai/z-ai/glm-5.3-flash"];
+        assert_eq!(glm["ear_status"], "warning");
+        let machines: Vec<&str> = glm["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            machines[0],
+            format!("gateway/gateway-1/{}/z-ai/glm-5.3-flash", "a".repeat(16))
+        );
+        assert_eq!(
+            submods[machines[0]]["ear_verifier_claims"]["connection_spki_sha256"],
+            "aa".repeat(32)
+        );
+        assert!(machines.iter().all(|m| submods.contains_key(*m)));
+        assert_eq!(
+            routes["cloud-api.near.ai/deepseek-ai/DeepSeek-V4.1-Flash-1017"]["ear_status"],
+            "contraindicated"
+        );
+        f.append(&claims);
+        let correction = f
+            .feed()
+            .unwrap()
+            .correction(2, Tier::None, "test", from + 120)
+            .unwrap();
+        let restated = correction["sr_scope"]["routes"].as_object().unwrap();
+        assert!(restated.values().all(|r| r["ear_status"] == "none"));
+        let twice = [gateway_review(from), gateway_review(from)];
+        let refused = f.feed().unwrap().routes_verdict(&twice, from + 60);
+        assert!(error(refused).contains("reviewed twice"));
+    }
+
+    const GLM: &str = "cloud-api.near.ai/z-ai/glm-5.3-flash";
+    const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+
+    #[test]
+    #[ignore = "this release drafts by method 1"]
+    fn each_route_reads_its_own_section() {
+        let f = Fixture::new("sections");
+        f.append(
+            &f.feed()
+                .unwrap()
+                .gateway_verdict(&gateway_review(f.now - 60), f.now)
+                .unwrap(),
+        );
+        let from = switched(&f);
+        let mut deepseek = route_review(DEEPSEEK, from);
+        deepseek.tier = Tier::Contraindicated;
+        let reviews = [gateway_review(from), deepseek];
+        f.append(
+            &f.feed()
+                .unwrap()
+                .routes_verdict(&reviews, from + 60)
+                .unwrap(),
+        );
+        let summary = f.feed().unwrap().summary(from + 60);
+        let hosts: Vec<&str> = summary.current.iter().map(|c| c.host.as_str()).collect();
+        let deepseek_route = format!("cloud-api.near.ai/{DEEPSEEK}");
+        assert!(
+            !hosts.contains(&"cloud-api.near.ai"),
+            "the gateway itself has no verdict, its routes do: {hosts:?}"
+        );
+        let route = |name: &str| summary.current.iter().find(|c| c.host == name).unwrap();
+        let glm = route(GLM);
+        assert_eq!((glm.seq, glm.method, glm.status), (3, 2, Tier::Warning));
+        assert_eq!(
+            glm.tls_keys,
+            ["aa".repeat(32)],
+            "the gateway's connection key"
+        );
+        assert_eq!(
+            glm.model_keys,
+            [ModelKey {
+                key: "7".repeat(64),
+                status: Tier::Warning,
+                instance_id: Some("model-1".into()),
+            }]
+        );
+        assert_eq!(glm.machines.len(), 3);
+        assert!(
+            glm.machines
+                .iter()
+                .all(|m| m.scope.ends_with("/z-ai/glm-5.3-flash"))
+        );
+        assert!(
+            glm.machines
+                .iter()
+                .any(|m| m.scope.starts_with("candidate/")
+                    && m.instance_id.as_deref() == Some("model-1")
+                    && m.boot.compose_hash.is_some()),
+            "a route's candidates keep the instance and boot an instance's own key is checked against"
+        );
+        assert!(glm.open.iter().any(|o| o.scope == "route"));
+        assert_eq!(route(&deepseek_route).status, Tier::Contraindicated);
+
+        let later = from + 120;
+        let only_glm = [gateway_review(later - 60)];
+        f.append(&f.feed().unwrap().routes_verdict(&only_glm, later).unwrap());
+        let summary = f.feed().unwrap().summary(later);
+        let route = |name: &str| summary.current.iter().find(|c| c.host == name).unwrap();
+        assert_eq!(route(GLM).seq, 4);
+        let dropped = route(&deepseek_route);
+        assert_eq!((dropped.seq, dropped.status), (4, Tier::None));
+        assert_eq!(
+            dropped.ended.as_ref().unwrap().reason,
+            "entry 4 reviews the gateway without this route"
+        );
+        let correction = f
+            .feed()
+            .unwrap()
+            .correction(4, Tier::Contraindicated, "test", later)
+            .unwrap();
+        f.append(&correction);
+        let summary = f.feed().unwrap().summary(later);
+        let glm = summary.current.iter().find(|c| c.host == GLM).unwrap();
+        assert_eq!(
+            (glm.status, glm.corrected_by),
+            (Tier::Contraindicated, Some(5))
+        );
+    }
+
+    fn beside(mut review: gateway::Review) -> gateway::Review {
+        let path = crate::profile::Path {
+            model: "z-ai/glm-5.3-flash".into(),
+            file: "docker-compose.yml".into(),
+            proxy: "vllm-proxy".into(),
+            upstream: vec!["vllm".into()],
+            outside: Vec::new(),
+            services: vec!["vllm-proxy".into(), "vllm".into()],
+        };
+        let candidate = &mut review.candidates[0];
+        candidate.profile = Some(crate::profile::Profile {
+            models: vec![crate::profile::Served {
+                path,
+                releases: Vec::new(),
+                logged: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        let named = vec!["sidecar".into(), "vllm-proxy".into()];
+        candidate
+            .checks
+            .push(Check::new(4, "quote_access", Status::Warn, "x").about(named));
+        review
+    }
+
+    #[test]
+    #[ignore = "this release drafts by method 1"]
+    fn a_section_names_the_services_beside_its_route_that_a_finding_names() {
+        let f = Fixture::new("neighbours");
+        let from = switched(&f);
+        let reviews = [
+            beside(gateway_review(from)),
+            beside(route_review(DEEPSEEK, from)),
+        ];
+        let claims = f
+            .feed()
+            .unwrap()
+            .routes_verdict(&reviews, from + 60)
+            .unwrap();
+        let named = |route: &str| -> Vec<String> {
+            claims["sr_scope"]["routes"][route]["neighbours"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["service"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            named(GLM),
+            ["sidecar"],
+            "vllm-proxy is on the route's own path"
+        );
+        assert_eq!(
+            named(&format!("cloud-api.near.ai/{DEEPSEEK}")),
+            ["sidecar", "vllm-proxy"],
+            "no path for the model: every service the finding names"
+        );
+        f.append(&claims);
+        let summary = f.feed().unwrap().summary(from + 60);
+        let glm = summary.current.iter().find(|c| c.host == GLM).unwrap();
+        assert_eq!(
+            glm.neighbours,
+            [Neighbour {
+                machine: format!("candidate/model-1/{}/z-ai/glm-5.3-flash", "c".repeat(16)),
+                service: "sidecar".into(),
+                check: "quote_access".into(),
+                status: Status::Warn,
+            }]
+        );
+    }
+
+    #[test]
+    #[ignore = "this release drafts by method 1"]
+    fn the_gate_admits_a_route_by_its_section_alone() {
+        let f = Fixture::new("sections-gate");
+        let deepseek = route_review(DEEPSEEK, f.now - 60);
+        f.append(&f.feed().unwrap().gateway_verdict(&deepseek, f.now).unwrap());
+        let from = switched(&f);
+        let glm_only = [gateway_review(from)];
+        f.append(
+            &f.feed()
+                .unwrap()
+                .routes_verdict(&glm_only, from + 60)
+                .unwrap(),
+        );
+        let summary = f.feed().unwrap().summary(from + 60);
+        let head = summary.head.as_ref().unwrap();
+        let kids = f.keys.kids();
+        let state = crate::mirror::State {
+            code_hash: "code".into(),
+            keys: 0,
+            kids: crate::mirror::sorted(kids.clone()),
+            checkpoint: None,
+            head: Some(crate::mirror::Head {
+                seq: head.seq,
+                sha256: head.sha256.clone(),
+            }),
+        };
+        let policy = crate::gate::Policy {
+            accept_warning: true,
+        };
+        let decide = |host: &str| {
+            let current = summary.current.iter().find(|c| c.host == host);
+            crate::gate::decide(&state, &kids, Some(head), current, policy)
+        };
+        let pass = decide(GLM).unwrap();
+        assert_eq!(pass.seq, 3);
+        assert_eq!(pass.tls_keys, ["aa".repeat(32)]);
+        assert_eq!(pass.model_keys, ["7".repeat(64)]);
+        let bare = decide("cloud-api.near.ai").unwrap_err();
+        assert!(
+            bare.iter().any(|r| r.contains("no verdict for this host")),
+            "{bare:?}"
+        );
+        let dropped = decide(&format!("cloud-api.near.ai/{DEEPSEEK}")).unwrap_err();
+        assert!(
+            dropped.iter().any(|r| r.contains(
+                "entry 3 ended this host: entry 3 reviews the gateway without this route"
+            )),
+            "{dropped:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "this release drafts by method 1"]
+    fn a_section_names_only_the_entrys_machines_and_each_machine_is_in_one() {
+        let f = Fixture::new("sections-checked");
+        let from = switched(&f);
+        let feed = f.feed().unwrap();
+        let claims = feed
+            .routes_verdict(&[gateway_review(from)], from + 60)
+            .unwrap();
+        let refused = |claims: &Value| format!("{:#}", feed.write_draft(claims).err().unwrap());
+        let mut stranger = claims.clone();
+        stranger["sr_scope"]["routes"][GLM]["machines"][0] = "gateway/other/00/m".into();
+        assert!(refused(&stranger).contains("which the entry does not review"));
+        let mut unplaced = claims.clone();
+        unplaced["sr_scope"]["routes"][GLM]["machines"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(refused(&unplaced).contains("every machine"));
+        let mut elsewhere = claims.clone();
+        let section = elsewhere["sr_scope"]["routes"][GLM].take();
+        elsewhere["sr_scope"]["routes"] = serde_json::json!({ "example.org/m": section });
+        assert!(refused(&elsewhere).contains("is not a route through"));
+        let mut early = claims.clone();
+        early["sr_method"] = 1.into();
+        early["iat"] = (from - 1).into();
+        assert!(refused(&early).contains("route sections follow method 2"));
+    }
+
     #[test]
     fn a_gateway_entry_pins_only_the_gateway() {
         let f = Fixture::new("gateway");
@@ -1510,6 +2676,7 @@ mod tests {
             [ModelKey {
                 key: "7".repeat(64),
                 status: Tier::Warning,
+                instance_id: Some("model-1".into()),
             }],
             "only the candidate whose key is bound and listed repeatedly"
         );
@@ -1573,7 +2740,8 @@ mod tests {
             listing("model-2", "dd"),
             listing("model-1", "cc"),
         ])
-        .unwrap();
+        .unwrap()
+        .0;
         let instances: Vec<&str> = review
             .candidates
             .iter()
@@ -1586,13 +2754,73 @@ mod tests {
     }
 
     #[test]
-    fn a_repeat_that_differs_is_refused() {
+    fn a_repeat_with_other_results_keeps_the_worst_of_each_check() {
+        let f = Fixture::new("gateway-disagree");
+        let at = f.now - 60;
+        let listing = |results: [Status; 3]| {
+            let mut review = candidate("model-1", Some("cc".repeat(32)), at);
+            review.checks.push(Check::new(6, "same", Status::Pass, ""));
+            for (check, status) in review.checks.iter_mut().zip(results) {
+                check.status = status;
+                check.detail = status.name().into();
+            }
+            review
+        };
+        let (pass, warn) = (Status::Pass, Status::Warn);
+        let listings = || {
+            vec![
+                listing([pass, Status::Unknown, pass]),
+                listing([Status::Fail, warn, pass]),
+                listing([pass, pass, pass]),
+            ]
+        };
+        for turn in 0..3 {
+            let mut listings = listings();
+            listings.rotate_left(turn);
+            let (kept, disagreeing) = gateway::distinct(listings).unwrap();
+            assert_eq!(disagreeing, ["model-1"]);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].tier, Tier::Contraindicated);
+            let checks = &kept[0].checks;
+            assert_eq!(
+                [checks[0].status, checks[1].status, checks[2].status],
+                [Status::Fail, Status::Unknown, pass]
+            );
+            assert_eq!(
+                checks[0].detail,
+                "fail; another listing of this machine in the same answer: pass, pass"
+            );
+            assert_eq!(checks[1].detail.matches("another listing").count(), 2);
+            assert_eq!(checks[2].detail, "pass");
+            let mut review = gateway_review(at);
+            review.candidates = kept;
+            let claims = f.feed().unwrap().gateway_verdict(&review, f.now).unwrap();
+            assert_eq!(claims["sr_scope"]["machines"], 2);
+        }
+    }
+
+    #[test]
+    fn a_repeat_with_other_facts_is_refused() {
         let at = 1_800_000_000;
-        let first = candidate("model-1", Some("cc".repeat(32)), at);
-        let mut repeat = candidate("model-1", Some("cc".repeat(32)), at);
-        repeat.checks[1].status = Status::Unknown;
-        let error = gateway::distinct(vec![first, repeat]).unwrap_err();
-        assert!(error.to_string().contains("different reviews"), "{error}");
+        let first = || candidate("model-1", Some("cc".repeat(32)), at);
+        let changes: [fn(&mut crate::review::Review); 5] = [
+            |r| r.facts.rtmr = Some(["00", "00", "00", "11"].map(|b| b.repeat(48))),
+            |r| r.facts.compose_hash = "11".repeat(32),
+            |r| r.facts.signing_key = format!("ed25519:{}", "11".repeat(32)),
+            |r| r.fetched_at += 1,
+            |r| {
+                r.checks.pop();
+            },
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut repeat = first();
+            change(&mut repeat);
+            let error = gateway::distinct(vec![first(), repeat]).unwrap_err();
+            assert!(
+                error.to_string().contains("different facts"),
+                "{i}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -1602,7 +2830,8 @@ mod tests {
             candidate("model-1", Some("cc".repeat(32)), at),
             candidate("model-1", Some("ee".repeat(32)), at),
         ])
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(kept.len(), 2);
     }
 
@@ -1769,7 +2998,7 @@ mod tests {
     fn every_entry_names_its_method_and_older_ones_read_as_method_1() {
         let f = Fixture::new("method");
         let claims = f.verdict();
-        assert_eq!(claims["sr_method"], METHOD);
+        assert_eq!(claims["sr_method"], 1, "a new feed starts with method 1");
         f.append(&claims);
         let mut older = f.verdict();
         older.as_object_mut().unwrap().remove("sr_method");
@@ -1803,6 +3032,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "this release drafts by method 1"]
     fn from_the_announced_time_every_entry_follows_the_new_method() {
         let f = Fixture::new("switch");
         let from = f.now + ANNOUNCE_SECS;
@@ -1821,9 +3051,26 @@ mod tests {
         let summary = f.feed().unwrap().summary(from);
         assert_eq!((summary.method, summary.method_next), (2, None));
         assert_eq!(summary.current[0].method, 2);
+        assert_eq!(
+            f.verdict()["sr_method"],
+            2,
+            "a draft follows the method in force"
+        );
+        let later = from + ANNOUNCE_SECS;
+        let mut next = issued(&f.verdict(), from, 2);
+        let unknown = MethodNext {
+            version: METHOD + 1,
+            ..method_2(later)
+        };
+        Feed::announce(&mut next, &unknown).unwrap();
+        f.append(&next);
+        let refused = f.feed().unwrap().retirement(&f.kid(1), "test", later);
         assert!(
-            refusal(&f, &f.verdict()).contains("follows method 1, but method 2 applies"),
-            "a build of method 1 drafts nothing once method 2 applies"
+            format!("{:#}", refused.err().unwrap()).contains(&format!(
+                "method {} applies, and this build drafts by methods up to {METHOD}",
+                METHOD + 1
+            )),
+            "a build drafts nothing once a method it does not know applies"
         );
     }
 
@@ -1958,6 +3205,7 @@ mod tests {
             alg: ALG.into(),
             typ: "JWT".into(),
             kid: a.clone(),
+            sr_sigs: Vec::new(),
         })
         .unwrap();
         let draft = f.dir.join("by-a.draft");
@@ -1979,13 +3227,14 @@ mod tests {
                 alg: ALG.into(),
                 typ: "JWT".into(),
                 kid: kid.into(),
+                sr_sigs: Vec::new(),
             })
             .unwrap()
         };
         let payload = b64_json(&claims).unwrap();
         let error = format!(
             "{:#}",
-            feed.check_next(&header(&a), &payload).err().unwrap()
+            feed.check_next(&header(&a), &payload, true).err().unwrap()
         );
         assert!(error.contains("cannot retire itself"), "{error}");
         claims["sr_feed"]["retires"]["kid"] = "stranger".into();
@@ -2048,5 +3297,462 @@ mod tests {
         assert!(der_to_fixed(&der[..10]).is_err());
         der.push(0);
         assert!(der_to_fixed(&der).is_err());
+    }
+
+    /// The fixture's P-256 keys and the given ML-DSA-65 keys, after a checkpoint on entry `seq`.
+    fn quantum_keys(f: &Fixture, secrets: &[&pq::Secret], seq: u64) -> Keys {
+        let sha256 = f
+            .feed()
+            .unwrap()
+            .hashes()
+            .get(seq as usize - 1)
+            .cloned()
+            .unwrap_or_else(|| "00".repeat(32));
+        let publics = secrets.iter().map(|s| s.public().clone()).collect();
+        Keys::with_pq(
+            f.keys.p256.clone(),
+            publics,
+            Some(Checkpoint { seq, sha256 }),
+        )
+        .unwrap()
+    }
+
+    /// Drafts `claims`, signs the draft with each ML-DSA-65 key, then with the YubiKey, and seals it.
+    fn append_signed(
+        f: &Fixture,
+        keys: &Keys,
+        claims: &Value,
+        secrets: &[&pq::Secret],
+    ) -> Result<PathBuf> {
+        let feed = Feed::open(&f.dir, keys.clone())?;
+        let drafted = feed.write_draft(claims)?;
+        for secret in secrets {
+            cosign(&drafted.path, secret)?;
+        }
+        let sig = drafted.path.with_extension("sig");
+        f.signer(&drafted.kid).sign(&drafted.path, &sig);
+        feed.seal(&drafted.path, &sig)
+    }
+
+    fn error<T>(result: Result<T>) -> String {
+        format!("{:#}", result.err().unwrap())
+    }
+
+    #[test]
+    fn after_the_checkpoint_an_entry_needs_both_signatures() {
+        let f = Fixture::new("pq-both");
+        f.append(&f.verdict());
+        let (one, two) = (
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+        );
+        let keys = quantum_keys(&f, &[&one, &two], 1);
+        let drafted = Feed::open(&f.dir, keys.clone())
+            .unwrap()
+            .write_draft(&f.verdict())
+            .unwrap();
+        assert_eq!(
+            drafted.cosigners,
+            [(
+                pq::Alg::MlDsa,
+                vec![one.public().kid.clone(), two.public().kid.clone()]
+            )]
+        );
+        let unsigned = error(append_signed(&f, &keys, &f.verdict(), &[]));
+        assert!(
+            unsigned.contains("needs an ML-DSA-65 signature"),
+            "{unsigned}"
+        );
+        append_signed(&f, &keys, &f.verdict(), &[&two]).unwrap();
+
+        let feed = Feed::open(&f.dir, keys.clone()).unwrap();
+        let algs: Vec<_> = feed.summary(f.now).keys.iter().map(|k| k.alg).collect();
+        assert_eq!(
+            algs,
+            [ALG, ALG, pq::Alg::MlDsa.name(), pq::Alg::MlDsa.name()]
+        );
+        assert_eq!(
+            f.feed().unwrap().hashes(),
+            feed.hashes(),
+            "P-256 alone still reads it"
+        );
+        let mirrored = Feed::from_entries(
+            (1..=2)
+                .map(|seq| std::fs::read_to_string(feed.entry_file(seq).unwrap()).unwrap())
+                .collect(),
+            keys,
+        );
+        assert!(mirrored.is_ok());
+    }
+
+    #[test]
+    fn an_unknown_or_wrong_ml_dsa_signature_is_refused() {
+        let f = Fixture::new("pq-wrong");
+        f.append(&f.verdict());
+        let (one, stranger) = (
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+        );
+        let keys = quantum_keys(&f, &[&one], 1);
+        let unknown = error(append_signed(&f, &keys, &f.verdict(), &[&stranger]));
+        assert!(unknown.contains("not one of the feed's keys"), "{unknown}");
+
+        let feed = Feed::open(&f.dir, keys.clone()).unwrap();
+        let drafted = feed.write_draft(&f.verdict()).unwrap();
+        cosign(&drafted.path, &one).unwrap();
+        let signed = std::fs::read_to_string(&drafted.path).unwrap();
+        let mut other = f.verdict();
+        other["ear_status"] = "warning".into();
+        let payload = b64_json(&other).unwrap();
+        let header = signed.split('.').next().unwrap();
+        std::fs::write(&drafted.path, format!("{header}.{payload}")).unwrap();
+        let sig = drafted.path.with_extension("sig");
+        f.signer(&drafted.kid).sign(&drafted.path, &sig);
+        let moved = error(feed.seal(&drafted.path, &sig));
+        assert!(moved.contains("does not verify"), "{moved}");
+    }
+
+    #[test]
+    fn the_checkpoint_pins_its_entry() {
+        let f = Fixture::new("pq-checkpoint");
+        f.append(&f.verdict());
+        let one = pq::Secret::generate(pq::Alg::MlDsa).unwrap();
+        let mut keys = quantum_keys(&f, &[&one], 1);
+        assert!(Feed::open(&f.dir, keys.clone()).is_ok());
+        keys.checkpoint.as_mut().unwrap().sha256 = "ab".repeat(32);
+        let error = format!("{:#}", Feed::open(&f.dir, keys).err().unwrap());
+        assert!(error.contains("is not the checkpoint"), "{error}");
+    }
+
+    #[test]
+    fn up_to_the_checkpoint_an_entry_carries_no_ml_dsa_signature() {
+        let f = Fixture::new("pq-before");
+        f.append(&f.verdict());
+        let one = pq::Secret::generate(pq::Alg::MlDsa).unwrap();
+        let keys = quantum_keys(&f, &[&one], 2);
+        let signed = error(append_signed(&f, &keys, &f.verdict(), &[&one]));
+        assert!(
+            signed.contains("carries no post-quantum signature"),
+            "{signed}"
+        );
+        let mut claims = f.verdict();
+        Feed::drop_key(&mut claims, &one.public().kid, "early").unwrap();
+        let feed = Feed::open(&f.dir, keys.clone()).unwrap();
+        let dropped = format!("{:#}", feed.write_draft(&claims).err().unwrap());
+        assert!(dropped.contains("drops no key"), "{dropped}");
+    }
+
+    #[test]
+    fn the_feed_names_the_keys_it_was_given() {
+        let f = Fixture::new("pq-kids");
+        f.append(&f.verdict());
+        let (one, yubikey) = (
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+        );
+        let keys = quantum_keys(&f, &[&one], 1);
+        let mut claims = f.verdict();
+        Feed::add_key(&mut claims, yubikey.public(), "YubiKey C").unwrap();
+        append_signed(&f, &keys, &claims, &[&one, &yubikey]).unwrap();
+        let feed = Feed::open(&f.dir, keys.clone()).unwrap();
+        let mut given = f.keys.kids();
+        given.push(one.public().kid.clone());
+        assert_eq!(feed.kids(), given);
+        assert_eq!(feed.checkpoint().map(|c| c.seq), Some(1));
+    }
+
+    #[test]
+    fn ml_dsa_keys_and_the_checkpoint_come_together() {
+        let f = Fixture::new("pq-args");
+        let one = pq::Secret::generate(pq::Alg::MlDsa).unwrap();
+        let checkpoint: Checkpoint = format!("44:{}", "AB".repeat(32)).parse().unwrap();
+        assert_eq!(
+            (checkpoint.seq, checkpoint.sha256.as_str()),
+            (44, "ab".repeat(32).as_str())
+        );
+        assert!("44:abc".parse::<Checkpoint>().is_err());
+        assert!("abc".parse::<Checkpoint>().is_err());
+        let p256 = f.keys.p256.clone();
+        assert!(Keys::with_pq(p256.clone(), vec![one.public().clone()], None).is_err());
+        assert!(Keys::with_pq(p256.clone(), Vec::new(), Some(checkpoint.clone())).is_err());
+        let twice = vec![one.public().clone(), one.public().clone()];
+        assert!(Keys::with_pq(p256, twice, Some(checkpoint)).is_err());
+    }
+
+    #[test]
+    fn a_verdict_drops_an_ml_dsa_key_the_other_signs() {
+        let f = Fixture::new("pq-drop");
+        f.append(&f.verdict());
+        let (one, two) = (
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+        );
+        let keys = quantum_keys(&f, &[&one, &two], 1);
+        let kid = one.public().kid.clone();
+        let feed = Feed::open(&f.dir, keys.clone()).unwrap();
+        let retirement = feed.retirement(&kid, "key file lost", f.now).unwrap();
+        let entry = format!("{:#}", feed.write_draft(&retirement).err().unwrap());
+        assert!(entry.contains("a verdict entry drops it"), "{entry}");
+
+        let mut claims = f.verdict();
+        Feed::drop_key(&mut claims, &kid, "key file lost").unwrap();
+        let drafted = feed.write_draft(&claims).unwrap();
+        assert_eq!(
+            drafted.cosigners,
+            [(pq::Alg::MlDsa, vec![two.public().kid.clone()])]
+        );
+        let offline = error(append_signed(&f, &keys, &claims, &[&one]));
+        assert!(
+            offline.contains("another of the feed's ML-DSA-65 keys signs it"),
+            "{offline}"
+        );
+        cosign(&drafted.path, &two).unwrap();
+        let (payload, mut header, _) = read_draft(&drafted.path).unwrap();
+        header.sr_sigs.push(Cosignature {
+            alg: pq::Alg::MlDsa.name().into(),
+            kid: kid.clone(),
+            sig: URL_SAFE_NO_PAD.encode(one.sign(&payload).unwrap()),
+        });
+        let planted = format!("{}.{payload}", b64_json(&header).unwrap());
+        std::fs::write(&drafted.path, planted).unwrap();
+        let sig = drafted.path.with_extension("sig");
+        f.signer(&drafted.kid).sign(&drafted.path, &sig);
+        let itself = format!("{:#}", feed.seal(&drafted.path, &sig).err().unwrap());
+        assert!(itself.contains("cannot retire itself"), "{itself}");
+        append_signed(&f, &keys, &claims, &[&two]).unwrap();
+
+        let retired = error(append_signed(&f, &keys, &f.verdict(), &[&one]));
+        assert!(retired.contains("retired by entry 2"), "{retired}");
+        append_signed(&f, &keys, &f.verdict(), &[&two]).unwrap();
+        assert_eq!(
+            f.feed().unwrap().hashes().len(),
+            3,
+            "P-256 alone still reads it"
+        );
+        let feed = Feed::open(&f.dir, keys.clone()).unwrap();
+        let mut last = f.verdict();
+        Feed::drop_key(&mut last, &two.public().kid, "last key").unwrap();
+        let error = format!("{:#}", feed.write_draft(&last).err().unwrap());
+        assert!(error.contains("would leave no ML-DSA-65 key"), "{error}");
+        let mut p256 = f.verdict();
+        Feed::drop_key(&mut p256, &f.kid(1), "wrong way").unwrap();
+        let error = format!("{:#}", feed.write_draft(&p256).err().unwrap());
+        assert!(error.contains("its own entry retires it"), "{error}");
+    }
+
+    #[test]
+    fn a_key_joins_by_an_entry_both_types_sign() {
+        let f = Fixture::new("pq-add");
+        f.append(&f.verdict());
+        let (one, two) = (
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+        );
+        let yubikey = pq::Secret::generate(pq::Alg::MlDsa).unwrap();
+        let keys = quantum_keys(&f, &[&one, &two], 1);
+        let mut claims = f.verdict();
+        Feed::add_key(
+            &mut claims,
+            yubikey.public(),
+            "YubiKey C replaces key file 1",
+        )
+        .unwrap();
+        let drafted = Feed::open(&f.dir, keys.clone())
+            .unwrap()
+            .write_draft(&claims)
+            .unwrap();
+        assert_eq!(
+            drafted.adding.as_deref(),
+            Some(yubikey.public().kid.as_str())
+        );
+
+        let new_only = error(append_signed(&f, &keys, &claims, &[&yubikey]));
+        assert!(new_only.contains("by one of the feed's keys"), "{new_only}");
+        let old_only = error(append_signed(&f, &keys, &claims, &[&one]));
+        assert!(old_only.contains("must sign it too"), "{old_only}");
+        append_signed(&f, &keys, &claims, &[&one, &yubikey]).unwrap();
+
+        append_signed(&f, &keys, &f.verdict(), &[&yubikey]).unwrap();
+        let feed = Feed::open(&f.dir, keys.clone()).unwrap();
+        let added: Vec<_> = feed
+            .summary(f.now)
+            .keys
+            .iter()
+            .map(|k| k.added_by)
+            .collect();
+        assert_eq!(added, [None, None, None, None, Some(2)]);
+        let mut swap = f.verdict();
+        let replacement = pq::Secret::generate(pq::Alg::MlDsa).unwrap();
+        Feed::add_key(&mut swap, replacement.public(), "replaces key file 2").unwrap();
+        Feed::drop_key(&mut swap, &two.public().kid, "replaced").unwrap();
+        append_signed(&f, &keys, &swap, &[&yubikey, &replacement]).unwrap();
+        assert_eq!(
+            f.feed().unwrap().hashes().len(),
+            4,
+            "P-256 alone still reads it"
+        );
+        let dropped = error(append_signed(&f, &keys, &f.verdict(), &[&two]));
+        assert!(dropped.contains("retired by entry 4"), "{dropped}");
+
+        let mut again = f.verdict();
+        Feed::add_key(&mut again, yubikey.public(), "twice").unwrap();
+        let twice = error(append_signed(&f, &keys, &again, &[&yubikey]));
+        assert!(twice.contains("already one of the feed's keys"), "{twice}");
+    }
+
+    #[test]
+    fn no_key_is_added_at_or_before_the_checkpoint() {
+        let f = Fixture::new("pq-add-early");
+        f.append(&f.verdict());
+        let (one, early) = (
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+        );
+        let keys = quantum_keys(&f, &[&one], 2);
+        let mut claims = f.verdict();
+        Feed::add_key(&mut claims, early.public(), "too early").unwrap();
+        let refused = error(append_signed(&f, &keys, &claims, &[&one, &early]));
+        assert!(refused.contains("at or before the checkpoint"), "{refused}");
+        let retirement = Feed::open(&f.dir, keys.clone())
+            .unwrap()
+            .retirement(&f.kid(1), "no verdict", f.now)
+            .unwrap();
+        let mut both = retirement.clone();
+        both["sr_feed"]["adds"] = claims["sr_feed"]["adds"].clone();
+        let feed = Feed::open(&f.dir, keys).unwrap();
+        let error = format!("{:#}", feed.write_draft(&both).err().unwrap());
+        assert!(error.contains("adds or drops no key"), "{error}");
+    }
+
+    /// A feed after checkpoint entry 1 with ML-DSA-65 keys `one` and `two`, and SLH-DSA key
+    /// `hash` joined by entry 2.
+    fn with_hash(name: &str) -> (Fixture, Keys, [pq::Secret; 3]) {
+        let f = Fixture::new(name);
+        f.append(&f.verdict());
+        let (one, two) = (
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+            pq::Secret::generate(pq::Alg::MlDsa).unwrap(),
+        );
+        let hash = pq::Secret::generate(pq::Alg::SlhDsa).unwrap();
+        let keys = quantum_keys(&f, &[&one, &two], 1);
+        let mut claims = f.verdict();
+        Feed::add_key(&mut claims, hash.public(), "hash-based signatures").unwrap();
+        let unsigned = error(append_signed(&f, &keys, &claims, &[&one]));
+        assert!(unsigned.contains("must sign it too"), "{unsigned}");
+        append_signed(&f, &keys, &claims, &[&one, &hash]).unwrap();
+        (f, keys, [one, two, hash])
+    }
+
+    #[test]
+    fn an_slh_dsa_key_joins_and_is_then_required() {
+        let (f, keys, [one, two, hash]) = with_hash("slh-join");
+        let feed = Feed::open(&f.dir, keys.clone()).unwrap();
+        let drafted = feed.write_draft(&f.verdict()).unwrap();
+        assert_eq!(
+            drafted.cosigners,
+            [
+                (
+                    pq::Alg::MlDsa,
+                    vec![one.public().kid.clone(), two.public().kid.clone()]
+                ),
+                (pq::Alg::SlhDsa, vec![hash.public().kid.clone()]),
+            ]
+        );
+        let lattice_only = error(append_signed(&f, &keys, &f.verdict(), &[&one]));
+        assert!(
+            lattice_only.contains("needs an SLH-DSA-SHA2-128s signature"),
+            "{lattice_only}"
+        );
+        let hash_only = error(append_signed(&f, &keys, &f.verdict(), &[&hash]));
+        assert!(
+            hash_only.contains("needs an ML-DSA-65 signature"),
+            "{hash_only}"
+        );
+        append_signed(&f, &keys, &f.verdict(), &[&two, &hash]).unwrap();
+
+        let feed = Feed::open(&f.dir, keys.clone()).unwrap();
+        let summary = feed.summary(f.now);
+        let last = summary.keys.last().unwrap();
+        assert_eq!(
+            (last.alg, &last.kid, last.added_by),
+            ("SLH-DSA-SHA2-128s", &hash.public().kid, Some(2))
+        );
+        let mut alone = f.verdict();
+        Feed::drop_key(&mut alone, &hash.public().kid, "the only one").unwrap();
+        let error = format!("{:#}", feed.write_draft(&alone).err().unwrap());
+        assert!(
+            error.contains("would leave no SLH-DSA-SHA2-128s key"),
+            "{error}"
+        );
+        assert_eq!(
+            f.feed().unwrap().hashes().len(),
+            3,
+            "P-256 alone still reads it"
+        );
+    }
+
+    #[test]
+    fn a_second_slh_dsa_key_drops_the_first() {
+        let (f, keys, [one, _, hash]) = with_hash("slh-drop");
+        let spare = pq::Secret::generate(pq::Alg::SlhDsa).unwrap();
+        let mut claims = f.verdict();
+        Feed::add_key(&mut claims, spare.public(), "a second hash-based key").unwrap();
+        append_signed(&f, &keys, &claims, &[&one, &hash, &spare]).unwrap();
+        let mut claims = f.verdict();
+        Feed::drop_key(&mut claims, &hash.public().kid, "replaced").unwrap();
+        let itself = error(append_signed(&f, &keys, &claims, &[&one, &hash]));
+        assert!(
+            itself.contains("another of the feed's SLH-DSA-SHA2-128s keys"),
+            "{itself}"
+        );
+        append_signed(&f, &keys, &claims, &[&one, &spare]).unwrap();
+        let dropped = error(append_signed(&f, &keys, &f.verdict(), &[&one, &hash]));
+        assert!(dropped.contains("retired by entry 4"), "{dropped}");
+        append_signed(&f, &keys, &f.verdict(), &[&one, &spare]).unwrap();
+        assert_eq!(
+            f.feed().unwrap().hashes().len(),
+            5,
+            "P-256 alone still reads it"
+        );
+    }
+
+    #[test]
+    fn a_signature_names_its_keys_type() {
+        let (f, keys, [one, _, hash]) = with_hash("slh-type");
+        let feed = Feed::open(&f.dir, keys).unwrap();
+        let drafted = feed.write_draft(&f.verdict()).unwrap();
+        cosign(&drafted.path, &one).unwrap();
+        let (payload, mut header, _) = read_draft(&drafted.path).unwrap();
+        header.sr_sigs.push(Cosignature {
+            alg: pq::Alg::MlDsa.name().into(),
+            kid: hash.public().kid.clone(),
+            sig: URL_SAFE_NO_PAD.encode(one.sign(&payload).unwrap()),
+        });
+        let planted = format!("{}.{payload}", b64_json(&header).unwrap());
+        std::fs::write(&drafted.path, planted).unwrap();
+        let sig = drafted.path.with_extension("sig");
+        f.signer(&drafted.kid).sign(&drafted.path, &sig);
+        let error = format!("{:#}", feed.seal(&drafted.path, &sig).err().unwrap());
+        assert!(
+            error.contains("is an SLH-DSA-SHA2-128s key, but its signature says ML-DSA-65"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_slh_dsa_key_joins_by_an_entry_only() {
+        let f = Fixture::new("slh-given");
+        let hash = pq::Secret::generate(pq::Alg::SlhDsa).unwrap();
+        let checkpoint = Checkpoint {
+            seq: 1,
+            sha256: "00".repeat(32),
+        };
+        let given = Keys::with_pq(
+            f.keys.p256.clone(),
+            vec![hash.public().clone()],
+            Some(checkpoint),
+        );
+        let error = format!("{:#}", given.err().unwrap());
+        assert!(error.contains("join through its entries"), "{error}");
     }
 }

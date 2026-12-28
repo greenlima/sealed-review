@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,25 +10,35 @@ mod attributes;
 mod binding;
 mod bundle;
 mod compose;
+mod deploy;
 mod diff;
 mod drift;
 mod e2ee;
+mod envelope;
 mod events;
 mod feed;
 mod fetch;
 mod gate;
 mod gateway;
 mod gpu;
+mod history;
 mod image;
+mod instance;
 mod kms;
 mod launcher;
 mod measure;
 mod mirror;
+mod models;
+mod moment;
 mod ohttp;
+mod pq;
+mod profile;
+mod provenance;
 mod quote;
 mod registry;
 mod report;
 mod review;
+mod routes;
 mod style;
 mod verdict;
 
@@ -80,6 +90,27 @@ enum Command {
         new: PathBuf,
         #[command(flatten)]
         images: ImageArgs,
+    },
+    /// Verify GitHub's saved build attestations for an image offline and print what built it as JSON
+    Provenance {
+        /// GitHub's answer for `/repos/<repository>/attestations/sha256:<digest>`, saved
+        answer: PathBuf,
+        /// The image, pinned by digest (`docker.io/nearaidev/cloud-api@sha256:…`)
+        #[arg(long)]
+        image: String,
+    },
+    /// What a saved bundle's launcher log left running at a moment (UTC), or what changed between two, as JSON
+    At {
+        /// A saved bundle (`machine-N.json`) or gateway answer
+        bundle: PathBuf,
+        /// The moment, in UTC: `2026-11-06`, `2026-11-06T12:00` or `2026-11-06T12:00:00Z`
+        #[arg(long, required_unless_present = "from", conflicts_with = "from")]
+        time: Option<moment::Moment>,
+        /// With `--to`: the actions logged between two moments, and what they changed
+        #[arg(long, requires = "to")]
+        from: Option<moment::Moment>,
+        #[arg(long, requires = "from")]
+        to: Option<moment::Moment>,
     },
     /// Review every machine of a fetch directory and write the next feed entry, unsigned
     Draft {
@@ -169,6 +200,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List NEAR's sealed models from the gateway's catalog, grouped by the machine each answer names, without a key; JSON on stdout when piped or with `--json`
+    Models {
+        /// Read a run `--save` wrote instead of fetching
+        #[arg(long, conflicts_with = "save")]
+        from: Option<PathBuf>,
+        /// Write the catalog and every answer as received, to list again offline or compare later
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// An earlier saved run: name the models and machines that came or went, and fail if any did
+        #[arg(long)]
+        previous: Option<PathBuf>,
+        /// Print the JSON on stdout even when it is a terminal
+        #[arg(long)]
+        json: bool,
+    },
     /// Read the feed from its mirror and say whether a request to the host may be sent, and to which machines
     Gate {
         #[command(flatten)]
@@ -189,11 +235,43 @@ enum Command {
         /// Write the exact request and answer bytes, still encrypted, and NEAR's signature for them to this file
         #[arg(long)]
         save: Option<PathBuf>,
+        /// Through the gateway, encrypt to the model key every instance shares instead of one
+        /// reviewed instance's own key, checked against the entry's evidence
+        #[arg(long)]
+        shared_key: bool,
+        /// Where each entry's evidence is released, for the Intel collateral an instance's own key is checked with
+        #[arg(long, default_value = history::RELEASES)]
+        evidence: String,
     },
     /// NEAR's gateway (cloud-api.near.ai): fetch its answer for a model, its images, or check it offline
     Gateway {
         #[command(subcommand)]
         command: GatewayCommand,
+    },
+    /// The feed's post-quantum keys: make one, or sign a draft with one before the YubiKey signs it
+    Pq {
+        #[command(subcommand)]
+        command: PqCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PqCommand {
+    /// Make a key: `<out>.key`, sealed under a passphrase asked twice, and `<out>-public.pem`
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+        /// ML-DSA-65 signs every entry after the checkpoint; SLH-DSA-SHA2-128s, a hash-based
+        /// signature, every entry once an entry adds one of its keys
+        #[arg(long, value_enum, default_value = "ml-dsa-65")]
+        alg: pq::Alg,
+    },
+    /// Add the key's signature to a draft, in place, before the YubiKey signs it
+    Sign {
+        draft: PathBuf,
+        /// The key file `pq keygen` wrote; its passphrase is asked for
+        #[arg(long)]
+        key_file: PathBuf,
     },
 }
 
@@ -201,7 +279,8 @@ enum Command {
 enum GatewayCommand {
     /// Fetch the gateway's attestation answer with a fresh nonce, no API key, and the evidence it needs
     Fetch {
-        #[arg(long, default_value = gateway::MODEL)]
+        /// The model's id in the gateway's catalog, e.g. `z-ai/glm-5.3-flash`; `models` lists the sealed ones
+        #[arg(long)]
         model: String,
         /// Directory for the model's gateway answers, one `answer-<time>.json` each; answers stay for 24 hours
         #[arg(long)]
@@ -223,29 +302,33 @@ enum GatewayCommand {
         #[command(flatten)]
         images: ImageArgs,
     },
-    /// Review the newest answer of a directory `gateway fetch` fills and write the next feed entry for its route, unsigned
+    /// Review the newest answer of each directory `gateway fetch` fills, one per model in the feed's routes, and write the next feed entry, unsigned: one entry for one route, or from method 2, which this release does not draft by, one entry for the gateway with a section per route
     Draft {
-        answers: PathBuf,
+        #[arg(required = true)]
+        answers: Vec<PathBuf>,
         #[command(flatten)]
         feed: FeedArgs,
         #[command(flatten)]
         images: ImageArgs,
         #[command(flatten)]
-        announce: AnnounceArgs,
+        announce: Box<AnnounceArgs>,
     },
 }
 
 #[derive(clap::Args)]
 struct GateArgs {
     /// The feed name: `cloud-api.near.ai/<model id>` for the route through NEAR's gateway, or a direct host
-    #[arg(long, default_value = gateway::ROUTE)]
+    #[arg(long)]
     host: String,
     /// The mirror contract's account, e.g. `<name>.testnet`
     #[arg(long)]
     contract: String,
-    /// The feed's P-256 public keys (PEM), one `--key` each
+    /// The feed's public keys (PEM), one `--key` each: P-256, and ML-DSA-65 with `--checkpoint`
     #[arg(long = "key", required = true)]
     keys: Vec<PathBuf>,
+    /// `<seq>:<sha256>` of the last entry signed by P-256 alone; every later entry needs an ML-DSA-65 signature too
+    #[arg(long)]
+    checkpoint: Option<feed::Checkpoint>,
     /// Also let `warning` verdicts through
     #[arg(long, value_parser = ["warning"])]
     accept: Option<String>,
@@ -259,7 +342,7 @@ const RPC_HELP: &str = "A NEAR testnet RPC provider to read the mirror from, `ho
 
 impl GateArgs {
     async fn admit(&self) -> Result<gate::Admission> {
-        let keys = feed::Keys::read(&self.keys)?;
+        let keys = feed::Keys::read(&self.keys, self.checkpoint.clone())?;
         let rpcs = mirror::providers(&self.rpcs)?;
         let policy = gate::Policy {
             accept_warning: self.accept.is_some(),
@@ -297,15 +380,25 @@ struct FeedArgs {
     /// Feed directory: `000001.jwt`, `000002.jwt`, …
     #[arg(long)]
     feed: PathBuf,
-    /// The feed's P-256 public keys (PEM), one `--key` each, as each YubiKey exported its key;
-    /// the first one not retired signs new drafts
+    /// The feed's public keys (PEM), one `--key` each: P-256 as each YubiKey exported its key, the
+    /// first one not retired signing new drafts; and ML-DSA-65 with `--checkpoint`
     #[arg(long = "key", required = true)]
     keys: Vec<PathBuf>,
+    /// `<seq>:<sha256>` of the last entry signed by P-256 alone; every later entry needs an ML-DSA-65 signature too
+    #[arg(long)]
+    checkpoint: Option<feed::Checkpoint>,
+    /// Where each entry's evidence is released (`<base>/feed-<seq>/evidence-<seq>.tar.gz` and
+    /// `SHA256SUMS`), for `draft` and `drift` to compare launcher logs with the current entry's
+    #[arg(long, default_value = history::RELEASES)]
+    evidence: String,
 }
 
 impl FeedArgs {
     fn open(&self) -> Result<feed::Feed> {
-        feed::Feed::open(&self.feed, feed::Keys::read(&self.keys)?)
+        feed::Feed::open(
+            &self.feed,
+            feed::Keys::read(&self.keys, self.checkpoint.clone())?,
+        )
     }
 }
 
@@ -320,10 +413,35 @@ struct AnnounceArgs {
     /// Where the announced method is described, such as METHOD.md at its release tag
     #[arg(long, requires = "announce_method")]
     method_page: Option<String>,
+    /// An ML-DSA-65 or SLH-DSA-SHA2-128s public key (PEM) that joins the feed with this entry,
+    /// after the checkpoint; it signs the draft beside the feed's keys
+    #[arg(long, requires = "add_reason")]
+    add_key: Option<PathBuf>,
+    /// Why the key joins, such as "ML-DSA-65 YubiKey C replaces software key 1"
+    #[arg(long, requires = "add_key")]
+    add_reason: Option<String>,
+    /// A post-quantum key id, as `watcher verify` lists it, that stops signing with this entry;
+    /// another of the feed's keys of its type signs the draft
+    #[arg(long, requires = "drop_reason")]
+    drop_key: Option<String>,
+    /// Why the key stops, such as "replaced by YubiKey C"
+    #[arg(long, requires = "drop_key")]
+    drop_reason: Option<String>,
 }
 
 impl AnnounceArgs {
     fn apply(&self, claims: &mut serde_json::Value) -> Result<()> {
+        if let (Some(kid), Some(reason)) = (&self.drop_key, &self.drop_reason) {
+            feed::Feed::drop_key(claims, kid, reason)?;
+            eprintln!("drops key {kid}: {reason}");
+        }
+        if let (Some(path), Some(reason)) = (&self.add_key, &self.add_reason) {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let key = pq::Public::from_pem(&text)?;
+            feed::Feed::add_key(claims, &key, reason)?;
+            eprintln!("adds {} key {}: {reason}", key.alg.name(), key.kid);
+        }
         let (Some(version), Some(from), Some(page)) =
             (self.announce_method, self.method_from, &self.method_page)
         else {
@@ -337,6 +455,35 @@ impl AnnounceArgs {
         feed::Feed::announce(claims, &next)?;
         eprintln!("announces method {version} from {from}: {page}");
         Ok(())
+    }
+}
+
+/// The launcher logs behind a host's current entry, from that entry's released evidence.
+async fn previous(evidence: &str, current: Option<&feed::Current>) -> history::Previous {
+    let previous = history::previous(evidence, current).await;
+    if let history::Previous::Unavailable { seq, why } = &previous {
+        eprintln!(
+            "entry {seq}'s evidence could not be read, so launcher logs are not compared: {why}"
+        );
+    }
+    previous
+}
+
+/// Each launcher log check that did not pass, one line per machine.
+fn continuity(reviews: &[&review::Review]) {
+    for review in reviews {
+        let open = review
+            .checks
+            .iter()
+            .filter(|c| c.id == "launcher_log_continuous" && c.status != verdict::Status::Pass);
+        for check in open {
+            eprintln!(
+                "{}: launcher log {:?}, {}",
+                &review.facts.instance_id[..review.facts.instance_id.len().min(8)],
+                check.status,
+                check.detail
+            );
+        }
     }
 }
 
@@ -433,14 +580,33 @@ fn drafted(drafted: &feed::Drafted) {
     let path = &drafted.path;
     let sig = path.with_extension("sig");
     eprintln!("draft {}", path.display());
+    for (alg, kids) in &drafted.cosigners {
+        eprintln!(
+            "first, with the key file of {} key {}: watcher pq sign {} --key-file <file>",
+            alg.name(),
+            kids.join(" or "),
+            path.display()
+        );
+    }
+    if let Some(kid) = &drafted.adding {
+        eprintln!(
+            "and the key it adds, {kid}: watcher pq sign {} --key-file <its file>",
+            path.display()
+        );
+    }
     eprintln!(
         "sign it on the YubiKey holding key {}: yubico-piv-tool -a verify-pin --sign -s 9c -A ECCP256 -H SHA256 -i {} -o {}",
         drafted.kid,
         path.display(),
         sig.display()
     );
+    let checkpoint = if drafted.cosigners.is_empty() {
+        ""
+    } else {
+        " --checkpoint <seq>:<sha256>"
+    };
     eprintln!(
-        "then: watcher seal {} {} --feed <dir> --key <pem> --key <pem>",
+        "then: watcher seal {} {} --feed <dir> --key <pem> --key <pem>{checkpoint}",
         path.display(),
         sig.display()
     );
@@ -459,7 +625,12 @@ async fn main() -> Result<()> {
             let at = now()?;
             let mut coverage =
                 fetch::Coverage::new(tries, quiet).expecting(expected(expect.as_deref(), &host)?);
-            let bundles = fetch::sweep(&host, &mut coverage).await?;
+            let earlier = bundle::Sweep::read(&out)
+                .map(|(_, b)| b)
+                .unwrap_or_default();
+            let mut attested =
+                provenance::Asked::seeded(earlier.iter().flat_map(|b| &b.provenance));
+            let bundles = fetch::sweep(&host, &mut coverage, &mut attested).await?;
             let made = coverage.tries();
             for b in &bundles {
                 eprintln!("{}: {}", b.peer_spki_sha256, problems(b));
@@ -503,6 +674,31 @@ async fn main() -> Result<()> {
             let diff = diff::diff((&old_bundle, &old_review), (&new_bundle, &new_review))?;
             println!("{}", serde_json::to_string_pretty(&diff)?);
         }
+        Command::Provenance { answer, image } => {
+            let (_, digest) = image
+                .split_once("@sha256:")
+                .context("give the image pinned by digest, `name@sha256:…`")?;
+            let repository = provenance::repository(&image).with_context(|| {
+                format!("{image} is not in the reviewed repositories (profiles/provenance.json)")
+            })?;
+            let answer = std::fs::read_to_string(&answer)
+                .with_context(|| format!("reading {}", answer.display()))?;
+            let appraisal = provenance::appraise(&answer, digest, repository)?;
+            println!("{}", serde_json::to_string_pretty(&appraisal)?);
+        }
+        Command::At {
+            bundle,
+            time,
+            from,
+            to,
+        } => {
+            let machines = match (time, from, to) {
+                (Some(time), _, _) => moment::at(&bundle, &time)?,
+                (None, Some(from), Some(to)) => moment::between(&bundle, &from, &to)?,
+                _ => anyhow::bail!("give --time, or --from and --to"),
+            };
+            println!("{}", serde_json::to_string_pretty(&machines)?);
+        }
         Command::Draft {
             sweep,
             drift,
@@ -511,10 +707,13 @@ async fn main() -> Result<()> {
             images,
             announce,
         } => {
-            let feed = feed.open()?;
+            let (evidence, feed) = (feed.evidence.clone(), feed.open()?);
             let images = images.images()?;
             let now = now()?;
             let (sweep, bundles) = bundle::Sweep::read(&sweep)?;
+            let summary = feed.summary(now);
+            let current = summary.current.iter().find(|c| c.host == sweep.host);
+            let previous = previous(&evidence, current).await;
             let oldest = now.saturating_sub(max_age * 60 * 60);
             let (fresh, stale): (Vec<_>, Vec<_>) =
                 bundles.into_iter().partition(|b| b.fetched_at > oldest);
@@ -531,10 +730,12 @@ async fn main() -> Result<()> {
             let reviewed = fresh
                 .into_iter()
                 .map(|b| {
-                    let review = review::review(&b, &images)?;
+                    let logs = history::check(&history::of_bundle(&previous, &b));
+                    let review = review::machine(&b, &images, review::Role::Direct, vec![logs])?;
                     Ok((b, review))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            continuity(&reviewed.iter().map(|(_, r)| r).collect::<Vec<_>>());
             let mut claims = feed.verdict(&sweep, &reviewed, now)?;
             announce.apply(&mut claims)?;
             eprintln!("status {}", claims["ear_status"]);
@@ -590,7 +791,14 @@ async fn main() -> Result<()> {
         } => {
             let feed = feed.open()?;
             let rpcs = mirror::providers(&rpcs)?;
-            let report = mirror::check(&contract, feed.kids(), &feed.hashes(), &rpcs).await?;
+            let report = mirror::check(
+                &contract,
+                feed.kids(),
+                feed.checkpoint(),
+                &feed.hashes(),
+                &rpcs,
+            )
+            .await?;
             if json || !std::io::stdout().is_terminal() {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
@@ -610,6 +818,7 @@ async fn main() -> Result<()> {
         } => {
             let summary = feed.open()?.summary(now()?);
             let mut drifts = Vec::with_capacity(summary.current.len());
+            let mut earlier: HashMap<u64, history::Previous> = HashMap::new();
             for current in summary
                 .current
                 .iter()
@@ -617,16 +826,50 @@ async fn main() -> Result<()> {
             {
                 let at = now()?;
                 let observed = drift::observe(current, fetch::Coverage::new(tries, quiet)).await?;
-                drifts.push(drift::compare(current, &observed, at));
+                let previous = match earlier.entry(current.seq) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(history::previous(&feed.evidence, Some(current)).await)
+                    }
+                };
+                drifts.push(drift::compare(current, &observed, at, previous));
             }
             if json || !std::io::stdout().is_terminal() {
                 println!("{}", serde_json::to_string_pretty(&drifts)?);
             }
             eprint!("{}", style::Style::stderr().drift(&drifts));
-            let changed: usize = drifts.iter().map(|d| d.changed().count()).sum();
+            if let Some(reasons) = drift::due(&drifts) {
+                anyhow::bail!("{reasons}: a new review is due");
+            }
+        }
+        Command::Models {
+            from,
+            save,
+            previous,
+            json,
+        } => {
+            let saved = match &from {
+                Some(path) => models::Saved::read(path)?,
+                None => models::fetch().await?,
+            };
+            if let Some(path) = &save {
+                saved.write(path)?;
+            }
+            let mut listing = models::list(&saved)?;
+            if let Some(path) = &previous {
+                let earlier = models::list(&models::Saved::read(path)?)?;
+                listing.since_previous = Some(models::since(&earlier, &listing));
+            }
+            if json || !std::io::stdout().is_terminal() {
+                println!("{}", serde_json::to_string_pretty(&listing)?);
+            }
+            eprint!("{}", style::Style::stderr().models(&listing));
             anyhow::ensure!(
-                changed == 0,
-                "{changed} reviewed machine(s) changed since their verdict: a new review is due"
+                !listing
+                    .since_previous
+                    .as_ref()
+                    .is_some_and(models::Since::changed),
+                "NEAR's models or their machines changed since the previous run"
             );
         }
         Command::Gate { gate } => match gate.admit().await {
@@ -642,6 +885,8 @@ async fn main() -> Result<()> {
             prompt,
             stream,
             save,
+            shared_key,
+            evidence,
         } => {
             let (connect, routed) = gate::connect(&gate.host);
             if save.is_some() && routed.is_none() {
@@ -672,16 +917,47 @@ async fn main() -> Result<()> {
                 }
             };
             eprint!("{}", style.passed(&admission.pass));
-            let sealed = routed
-                .map(|_| {
+            let ephemeral = routed.is_some() && !shared_key;
+            let (sealed, instance_id) = match routed {
+                None => (None, None),
+                Some(_) if shared_key => {
                     let key = admission
                         .pass
                         .model_keys
                         .first()
                         .context("the gate passed no model key")?;
-                    e2ee::Client::new(key)
-                })
-                .transpose()?;
+                    (Some(e2ee::Client::new(key)?), None)
+                }
+                Some(_) => {
+                    let checking = style.spin(&format!(
+                        "checking each instance's own key against entry {}'s evidence",
+                        admission.pass.seq
+                    ));
+                    let verified = instance::own_key(
+                        &evidence,
+                        &format!("https://{connect}"),
+                        &admission.pass,
+                        &model,
+                    )
+                    .await;
+                    drop(checking);
+                    match verified {
+                        Ok(verified) => (
+                            Some(e2ee::Client::new(&verified.key)?.ephemeral()),
+                            Some(verified.instance_id),
+                        ),
+                        Err(error) => {
+                            eprintln!(
+                                "{}",
+                                style.failed(
+                                    &error.context("refused: no reviewed instance's own key")
+                                )
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            };
             let request = serde_json::json!({
                 "model": model,
                 "messages": [{ "role": "user", "content": prompt }],
@@ -755,6 +1031,7 @@ async fn main() -> Result<()> {
                 }
                 None => None,
             };
+            let strict = !stream || ephemeral;
             let signed = match (signed, stream) {
                 (None, _) => None,
                 (Some(Ok(Err(error))), _) => {
@@ -764,14 +1041,14 @@ async fn main() -> Result<()> {
                     );
                     std::process::exit(1);
                 }
-                (Some(Err(error)), false) => {
+                (Some(Err(error)), _) if strict => {
                     eprintln!(
                         "{}",
                         style.failed(&error.context("refused: the answer is not signed"))
                     );
                     std::process::exit(1);
                 }
-                (Some(Ok(Ok(gate::Signer::Gateway(key)))), false) => {
+                (Some(Ok(Ok(gate::Signer::Gateway(key)))), _) if strict => {
                     let error = anyhow::anyhow!(
                         "refused: the answer is signed by the gateway (key {}), not by the reviewed model key",
                         &key[..16]
@@ -780,12 +1057,13 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
                 (Some(Ok(Ok(signer))), _) => Some(Ok(signer)),
-                (Some(Err(error)), true) => Some(Err(error)),
+                (Some(Err(error)), _) => Some(Err(error)),
             };
             let model_key = sealed.as_ref().map(|c| &c.model_key()[..16]);
-            eprint!("{}", style.served(&answer.tls_key, model_key));
+            let instance_id = instance_id.as_deref();
+            eprint!("{}", style.served(&answer.tls_key, model_key, instance_id));
             if let Some(signed) = &signed {
-                eprintln!("{}", style.signed(signed));
+                eprintln!("{}", style.signed(signed, instance_id));
             }
             eprintln!("{}", style.opening(&model));
             match gate::reply_text(&answer.response) {
@@ -795,14 +1073,98 @@ async fn main() -> Result<()> {
             eprintln!("{}", style.closing());
         }
         Command::Gateway { command } => gateway_command(command).await?,
+        Command::Pq { command } => pq_command(command)?,
     }
     Ok(())
+}
+
+fn pq_command(command: PqCommand) -> Result<()> {
+    match command {
+        PqCommand::Keygen { out, alg } => {
+            let secret = pq::Secret::generate(alg)?;
+            let passphrase = pq::passphrase("passphrase for the new key")?;
+            anyhow::ensure!(
+                passphrase == pq::passphrase("the same passphrase again")?,
+                "the passphrases differ"
+            );
+            let sealed = secret.seal(&passphrase, pq::ITERATIONS)?;
+            let (key, public) = (suffixed(&out, ".key"), suffixed(&out, "-public.pem"));
+            create_new(&key, &sealed, true)?;
+            create_new(&public, &secret.public().pem(), false)?;
+            eprintln!(
+                "{} key {}: {} (keep two copies, offline) and {}",
+                alg.name(),
+                secret.public().kid,
+                key.display(),
+                public.display()
+            );
+        }
+        PqCommand::Sign { draft, key_file } => {
+            let described = feed::describe(&draft)?;
+            let status = described
+                .status
+                .map_or("none, a key change".to_owned(), |s| {
+                    serde_json::to_string(&s).unwrap_or_default()
+                });
+            eprintln!(
+                "entry {}: {}, status {status}",
+                described.seq,
+                described.host.as_deref().unwrap_or("no host")
+            );
+            if let Some(kid) = &described.adds {
+                eprintln!("it adds key {kid}");
+            }
+            if let Some(kid) = &described.drops {
+                eprintln!("it drops key {kid}");
+            }
+            let passphrase = pq::passphrase(&format!("passphrase for {}", key_file.display()))?;
+            let secret = pq::Secret::read(&key_file, &passphrase)?;
+            let (kid, alg) = (&secret.public().kid, secret.public().alg.name());
+            match feed::cosign(&draft, &secret)? {
+                Some(adding) => eprintln!(
+                    "signed by {alg} key {kid}; now sign with the key it adds, {adding}: \
+                     watcher pq sign {} --key-file <its file>",
+                    draft.display()
+                ),
+                None => eprintln!(
+                    "signed by {alg} key {kid}; now sign {} on the YubiKey, as `draft` said, \
+                     after each post-quantum key it lists",
+                    draft.display()
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Writes a file that must not exist yet; a key file readable by its owner only.
+fn create_new(path: &Path, text: &str, private: bool) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options
+        .open(path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 async fn gateway_command(command: GatewayCommand) -> Result<()> {
     match command {
         GatewayCommand::Fetch { model, out } => {
-            let bundle = gateway::fetch(&model).await?;
+            let earlier = gateway::answers(&out).unwrap_or_default();
+            let mut attested = provenance::Asked::seeded(earlier.iter().flat_map(|a| a.lookups()));
+            let bundle = gateway::fetch(&model, &mut attested).await?;
             let saved = gateway::save(&out, &bundle, now()?)?;
             eprintln!(
                 "{}: {} candidate listing(s); saved {}; {} earlier answer(s) kept, {} dropped (24 h old)",
@@ -830,7 +1192,7 @@ async fn gateway_command(command: GatewayCommand) -> Result<()> {
             previous,
             images,
         } => {
-            let review = gateway_reviewed(&answers, &images)?;
+            let review = gateway_reviewed(&answers, &images, None)?;
             let mut printed = serde_json::to_value(&review)?;
             if let Some(previous) = previous {
                 let since = gateway::since(&previous, &answers)?;
@@ -845,10 +1207,53 @@ async fn gateway_command(command: GatewayCommand) -> Result<()> {
             images,
             announce,
         } => {
-            let feed = feed.open()?;
-            let review = gateway_reviewed(&answers, &images)?;
-            let mut claims = feed.gateway_verdict(&review, now()?)?;
+            let (evidence, feed, at) = (feed.evidence.clone(), feed.open()?, now()?);
+            let sections = feed.sections(at);
+            anyhow::ensure!(
+                sections || answers.len() == 1,
+                "method 2, which puts several routes in one entry, does not apply yet; draft one route per entry"
+            );
+            let summary = feed.summary(at);
+            let mut earlier: HashMap<Option<u64>, history::Previous> = HashMap::new();
+            let mut routed = Vec::with_capacity(answers.len());
+            for dir in &answers {
+                let newest = gateway::answers(dir)?
+                    .pop()
+                    .context("no gateway answer to draft from")?;
+                anyhow::ensure!(
+                    !sections || routes::listed(&newest.model),
+                    "{} is not in the feed's routes (profiles/routes.json)",
+                    newest.model
+                );
+                let route = format!("{}/{}", newest.host, newest.model);
+                let current = summary.current.iter().find(|c| c.host == route);
+                let seq = current.filter(|c| c.ended.is_none()).map(|c| c.seq);
+                if let std::collections::hash_map::Entry::Vacant(e) = earlier.entry(seq) {
+                    e.insert(previous(&evidence, current).await);
+                }
+                routed.push((dir, seq));
+            }
+            let mut reviews = Vec::with_capacity(answers.len());
+            for (dir, seq) in routed {
+                let review = gateway_reviewed(dir, &images, earlier.get(&seq))?;
+                continuity(&review.candidates.iter().collect::<Vec<_>>());
+                reviews.push(review);
+            }
+            let mut claims = match sections {
+                true => {
+                    unrouted(&reviews);
+                    feed.routes_verdict(&reviews, at)?
+                }
+                false => feed.gateway_verdict(&reviews[0], at)?,
+            };
             announce.apply(&mut claims)?;
+            for (route, section) in claims["sr_scope"]["routes"]
+                .as_object()
+                .into_iter()
+                .flatten()
+            {
+                eprintln!("{route}: status {}", section["ear_status"]);
+            }
             eprintln!(
                 "{}: status {}",
                 claims["sr_scope"]["host"], claims["ear_status"]
@@ -857,6 +1262,19 @@ async fn gateway_command(command: GatewayCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Names each route of the feed's list that no answer directory covers: the entry gives it no verdict.
+fn unrouted(reviews: &[gateway::Review]) {
+    let drafted: HashSet<&str> = reviews.iter().map(|r| r.model.as_str()).collect();
+    for model in routes::models()
+        .iter()
+        .filter(|m| !drafted.contains(m.as_str()))
+    {
+        eprintln!(
+            "{model}: in the feed's routes, but no answer directory; this entry gives it no verdict"
+        );
+    }
 }
 
 /// Names each earlier answer with its age and the time it has left in the 24-hour window.
@@ -872,8 +1290,12 @@ fn kept_answers(kept: &[u64], at: u64) {
 }
 
 /// Reviews the newest answer at `answers` and names, per candidate, how its listing counted.
-fn gateway_reviewed(answers: &Path, images: &ImageArgs) -> Result<gateway::Review> {
-    let review = gateway::review(gateway::answers(answers)?, &images.images()?)?;
+fn gateway_reviewed(
+    answers: &Path,
+    images: &ImageArgs,
+    previous: Option<&history::Previous>,
+) -> Result<gateway::Review> {
+    let review = gateway::review(gateway::answers(answers)?, &images.images()?, previous)?;
     kept_answers(&review.earlier, review.fetched_at);
     for candidate in &review.candidates {
         if let Some(check) = candidate

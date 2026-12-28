@@ -1,4 +1,7 @@
+use std::sync::LazyLock;
+
 use dcap_qvl::quote::TDReport10;
+use serde::Deserialize;
 
 use crate::verdict::{Check, Status};
 
@@ -34,21 +37,35 @@ const NAMED: [(u64, &str); 9] = [
 const XFAM_PT: u64 = bit(8);
 const XFAM_LBR: u64 = bit(15);
 
-/// XFAM observed per dstack OS image (`os_image_hash`), until release records carry it.
-const RECORDED_XFAM: [(&str, u64); 3] = [
-    (
-        "91fd5d69ccee3e5ea4f2aeb8c9b632c4358c4ecfc29ba1aa6fb1e402af209829",
-        0x602e7,
-    ),
-    (
-        "8db40cb23008d6213668b5816702d100b37b859a8a5bfd18d938ae3a1b3715bd",
-        0x602e7,
-    ),
-    (
-        "3bb7d262416f47db06855d7b7cf7d380538747206014b3c0adcddfef9b7c4ef2",
-        0x602e7,
-    ),
-];
+#[derive(Deserialize)]
+struct Record {
+    os_image_hash: String,
+    xfam: String,
+}
+
+#[derive(Deserialize)]
+struct Records {
+    records: Vec<Record>,
+}
+
+/// XFAM observed per dstack OS image (`os_image_hash`), a reviewed list kept as data
+/// (`profiles/xfam.json`) until release records carry it.
+static RECORDED_XFAM: LazyLock<Vec<(String, u64)>> = LazyLock::new(|| {
+    let records: Records = serde_json::from_str(include_str!("../profiles/xfam.json"))
+        .expect("profiles/xfam.json holds the XFAM records");
+    records
+        .records
+        .into_iter()
+        .map(|r| {
+            let xfam = r
+                .xfam
+                .strip_prefix("0x")
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                .expect("profiles/xfam.json: xfam is a 0x-prefixed hex number");
+            (r.os_image_hash, xfam)
+        })
+        .collect()
+});
 
 fn named(attributes: u64) -> Vec<&'static str> {
     NAMED
@@ -223,6 +240,54 @@ mod tests {
         let recorded =
             recorded_xfam("3bb7d262416f47db06855d7b7cf7d380538747206014b3c0adcddfef9b7c4ef2");
         assert_eq!(recorded, Some(NEAR_XFAM));
+    }
+
+    #[test]
+    fn xfam_recorded_for_the_gateway_on_dstack_0_5_15() {
+        let recorded =
+            recorded_xfam("4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca");
+        assert_eq!(recorded, Some(NEAR_XFAM));
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReviewedRecord {
+        os_image_hash: String,
+        image: String,
+        xfam: String,
+        source: String,
+        recorded: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReviewedRecords {
+        records: Vec<ReviewedRecord>,
+    }
+
+    #[test]
+    fn every_record_names_its_image_source_and_date_once() {
+        let file: ReviewedRecords =
+            serde_json::from_str(include_str!("../profiles/xfam.json")).unwrap();
+        let hashes: std::collections::BTreeSet<&str> = file
+            .records
+            .iter()
+            .map(|r| r.os_image_hash.as_str())
+            .collect();
+        assert_eq!(hashes.len(), file.records.len());
+        assert_eq!(RECORDED_XFAM.len(), file.records.len());
+        for r in &file.records {
+            assert_eq!(r.os_image_hash.len(), 64);
+            assert!(
+                r.os_image_hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+            assert!(r.image.starts_with("dstack-"));
+            assert!(r.xfam.starts_with("0x"));
+            assert!(!r.source.is_empty());
+            assert_eq!(r.recorded.len(), 10);
+        }
     }
 
     #[test]
