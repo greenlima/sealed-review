@@ -821,6 +821,13 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_log_is_found_by_its_machine_only() {
+        let earlier = Earlier::sample(31, "gpu", "aa", &log());
+        assert_eq!(earlier.log("gpu"), Some(("aa", 0, log().as_slice())));
+        assert_eq!(earlier.log("new"), None);
+    }
+
+    #[test]
     fn evidence_holds_answers_alone_or_in_a_directory_per_route() {
         for answer in [
             "./gateway.json",
