@@ -926,7 +926,7 @@ pub fn check(images: &BTreeSet<String>, unread: Option<&str>, lookups: &[Lookup]
 mod tests {
     use super::*;
 
-    const SAVED: [(&str, &str, &str); 5] = [
+    const SAVED: [(&str, &str, &str); 8] = [
         (
             include_str!("../tests/fixtures/provenance/cloud-api.json"),
             "docker.io/nearaidev/cloud-api",
@@ -951,6 +951,21 @@ mod tests {
             include_str!("../tests/fixtures/provenance/cvm-ingress.json"),
             "docker.io/nearaidev/cvm-ingress",
             "9e9aacb7866a06aa6959fe1c6064f4c3ed62609af35e955df1b95e7325578435",
+        ),
+        (
+            include_str!("../tests/fixtures/provenance/vllm-proxy-rs.json"),
+            "docker.io/nearaidev/vllm-proxy-rs",
+            "da494a7dc83f9e686d1f0d5b3d4fdf493d58e4a9bc8d7a442c74d3635c273a90",
+        ),
+        (
+            include_str!("../tests/fixtures/provenance/vllm.json"),
+            "docker.io/nearaidev/vllm",
+            "2652c0481ca941da27dc9dea3557a6e671474dd627e78b0a26594b71b84242a2",
+        ),
+        (
+            include_str!("../tests/fixtures/provenance/sglang.json"),
+            "docker.io/nearaidev/sglang",
+            "1fd6a3f923253998019e25d6363396ee892436c8547575c33cb70b6876ae6b1e",
         ),
     ];
 
@@ -1012,6 +1027,15 @@ mod tests {
     }
 
     #[test]
+    fn a_build_on_the_provider_s_own_runner_is_refused_and_says_so() {
+        let answer = include_str!("../tests/fixtures/provenance/sglang-self-hosted.json");
+        let digest = "da8d4e4b5ec667499b58a21e56050aae9bcfc4df9669b3ac27e2e20af033d681";
+        let appraisal = appraise(answer, digest, "nearai/cvm-compose-files").unwrap();
+        assert!(appraisal.verified.is_empty());
+        assert_eq!(appraisal.refused, ["built on a self-hosted runner"]);
+    }
+
+    #[test]
     fn the_table_names_the_repository_not_the_image() {
         assert_eq!(
             repository("nearaidev/compose-manager-otelcol@sha256:ac9b"),
@@ -1021,7 +1045,7 @@ mod tests {
             repository("docker.io/nearaidev/cloud-api:latest"),
             Some("nearai/cloud-api")
         );
-        assert_eq!(repository("nearaidev/vllm-proxy-rs@sha256:e4a4"), None);
+        assert_eq!(repository("nearaidev/not-reviewed@sha256:e4a4"), None);
         assert_eq!(repository("nginx@sha256:dd"), None);
         let (answer, digest) = launcher();
         let other = appraise(answer, digest, "nearai/cloud-api").unwrap();
@@ -1240,7 +1264,7 @@ mod tests {
         let (manager, answered) = saved(1);
         let (_, other_answer) = saved(2);
         let unlisted = format!(
-            "docker.io/nearaidev/vllm-proxy-rs@sha256:{}",
+            "docker.io/nearaidev/not-reviewed@sha256:{}",
             "cd".repeat(32)
         );
         let with = |edit: fn(&mut Lookup)| {

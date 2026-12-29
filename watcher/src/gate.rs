@@ -707,6 +707,7 @@ mod tests {
             exp: 200,
             expired,
             corrected_by: None,
+            correction: None,
             tls_keys: vec!["aa".into()],
             model_keys: Vec::new(),
             open: Vec::new(),

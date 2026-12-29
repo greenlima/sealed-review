@@ -1,6 +1,6 @@
 # Countersign
 
-> This is `main`, release `0.4.0`: see [Releases](#releases).
+> This is `main`, release `0.4.1`: see [Releases](#releases).
 
 Confidential AI asks you to trust that the provider's hardware runs the code it claims, and the provider
 usually issues that evidence itself. A receipt proves afterwards what a machine signed; Countersign decides
@@ -56,6 +56,10 @@ Licensed under the [Apache License 2.0](LICENSE). Report a vulnerability private
 Every feed entry names the build that drafted it. [CHANGELOG.md](CHANGELOG.md) lists each release in full, and
 [ROADMAP.md](ROADMAP.md) what comes next.
 
+- `0.4.1` (29 Dec): a mistake in a signed entry gets a signed correction in one standard form (`watcher
+  correct`), and `verify` shows its reason. The launcher log check no longer takes every change of RTMR3 for
+  a new boot and warns when more than seven days lie between two logs, and the builds of NEAR's proxy and
+  engines are checked too.
 - `0.4.0` (28 Dec): entries can carry a second, post-quantum signature, and a second mirror contract checks
   both; neither is in use yet. `ask` encrypts to one reviewed instance's own key, `models` lists NEAR's sealed
   models, and `drift` fails on a machine no verdict covers that the gate would admit. New checks name
@@ -343,13 +347,15 @@ watcher verify --feed feed --key feed-public-a.pem --key feed-public-b.pem
 
 See: the number of entries verified, the head and both feed keys (and the entry that retired a key, if
 any), then one line per host: its current verdict's sequence number, status, machines reviewed, open checks
-and expiry, and any correction. The gateway route is named `cloud-api.near.ai/z-ai/glm-5.3-flash`; its
+and expiry, and any correction with its reason. The gateway route is named `cloud-api.near.ai/z-ai/glm-5.3-flash`; its
 machines are the gateway and the candidates. A host that stopped serving shows `ended`, with the reason and
 its successor, from its signed last entry. Add `--json` for each verdict in full: the gateway route's only
 TLS key is the gateway machine's, and its `model_keys` are the candidates' keys a request may be encrypted
 to. Changing one byte of any entry makes `verify` fail.
 
 ## 3b. Rerun the review behind an entry
+
+An entry that corrects another rests on that entry's evidence, which its own release holds again.
 
 Each entry's evidence is attached to the release `feed-<seq>`, six digits, as the entry's file is named,
 with its SHA-256 sums: for a direct entry, the bundles `watcher fetch` saved under `near/`; for a gateway

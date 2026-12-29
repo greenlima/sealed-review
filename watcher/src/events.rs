@@ -45,6 +45,27 @@ pub fn booted(events: &[Event], name: &str) -> Option<Vec<u8>> {
     hex::decode(&found.filter(|_| ended)?.event_payload).ok()
 }
 
+/// Every value RTMR3 held from the end of the boot on, when `events` lead to the `quoted` one; the
+/// quoted value alone when they do not.
+pub fn held(events: &[Event], quoted: &[u8; 48]) -> Vec<String> {
+    let mut register = [0u8; 48];
+    let mut ended = false;
+    let mut values = Vec::new();
+    for event in events.iter().filter(|e| e.imr == 3) {
+        let payload = hex::decode(&event.event_payload).unwrap_or_default();
+        extend(&mut register, &runtime_digest(event, &payload));
+        ended |= event.event == BOOT_END;
+        if ended {
+            values.push(hex::encode(register));
+        }
+    }
+    if ended && register == *quoted {
+        values
+    } else {
+        vec![hex::encode(quoted)]
+    }
+}
+
 /// The report's own ids, outside the quote, that RTMR3's `instance-id` and `app-id` events measure.
 pub struct Ids<'a> {
     pub instance_id: &'a str,
@@ -201,6 +222,29 @@ mod tests {
             event: name.to_owned(),
             event_payload: hex::encode(payload),
         }
+    }
+
+    #[test]
+    fn rtmr3_is_followed_from_the_boot_s_end_only_when_the_events_lead_to_the_quote() {
+        let events = [
+            event(3, "app-id", b"a"),
+            event(3, "system-ready", b""),
+            event(1, "other", b"x"),
+            event(3, "report-key", b"k"),
+        ];
+        let after = |n: usize| {
+            let mut register = [0u8; 48];
+            for e in events[..n].iter().filter(|e| e.imr == 3) {
+                let payload = hex::decode(&e.event_payload).unwrap();
+                extend(&mut register, &runtime_digest(e, &payload));
+            }
+            register
+        };
+        let (booted, now) = (after(2), after(4));
+        assert_eq!(held(&events, &now), [booted, now].map(hex::encode));
+        assert_eq!(held(&events[..3], &now), [hex::encode(now)]);
+        assert_eq!(held(&events[..1], &after(1)), [hex::encode(after(1))]);
+        assert_eq!(held(&[], &now), [hex::encode(now)]);
     }
 
     #[test]

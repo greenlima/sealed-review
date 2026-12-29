@@ -5,6 +5,24 @@ Each release of the watcher. Every feed entry names the build that drafted it in
 NEAR hackathon is `0.1.0`, the tag
 [`submission-2026-11-14`](https://github.com/greenlima/sealed-review/tree/submission-2026-11-14).
 
+## 0.4.1 (29 December 2026)
+
+- `launcher_log_continuous` no longer takes every change of RTMR3 for a new boot. A program that measures an
+  event of its own after the boot moves RTMR3 on; the boot is the same when the earlier value is still
+  reached in the replay, and the two logs are then compared. Entry 68 says of machine `19aea169` that it
+  "booted again since entry 66". It did not: one event was added, and its log kept every earlier action, with three
+  new ones. The check's result, `pass`, is right; its reason is not. A signed entry corrects it.
+- The same check warns when more than seven days, the launcher's retention, lie between the two logs. No
+  entry up to 68 is affected.
+- `watcher correct` reviews an entry's own evidence again and writes the entry that corrects it. It refuses
+  other evidence, words the entry does not have, and a changed result or status that is not declared; it
+  lists every difference, and writes the reason in one form: what the entry said, what is true, whether a
+  result changes, the cause. Until now it gave the entry and every machine in it one status, which is now
+  `watcher withdraw`, always with status `none`.
+- `watcher verify` shows a correction's reason under the verdict, and `--json` has it as `correction`.
+- `image_provenance` also asks for the builds of NEAR's proxy (`vllm-proxy-rs`) and engines (`vllm`,
+  `sglang`). An image built on NEAR's own runner instead of GitHub's stays `unknown`, and the detail says so.
+
 ## 0.4.0 (28 December 2026)
 
 Feed entries can carry a second, post-quantum signature: ML-DSA-65 (FIPS 204) beside the YubiKey's ES256,

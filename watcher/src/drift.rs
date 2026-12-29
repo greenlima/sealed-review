@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::deploy::{self, Moved};
+use crate::events;
 use crate::feed::{Boot, Current, Reviewed};
 use crate::fetch::{self, Coverage};
 use crate::gate::connect;
@@ -179,6 +180,8 @@ pub struct Observed {
     pub instance_id: String,
     pub workload: Option<Workload>,
     pub boot: Boot,
+    /// Every value RTMR3 held since the boot, the quoted one last.
+    pub rtmr3: Vec<String>,
     /// The launcher log as served, for comparing with the current entry's.
     pub actions: Option<Vec<serde_json::Value>>,
     /// SHA-256 of the TLS key the report attests.
@@ -195,6 +198,9 @@ pub struct Observed {
 impl Observed {
     pub fn read(role: &'static str, report: Report, files: Vec<deploy::File>) -> Result<Self> {
         let boot = boot(&report)?;
+        let rtmr3 = quoted_rtmr3(&boot)
+            .map(|quoted| events::held(report.events(), &quoted))
+            .unwrap_or_default();
         let evidence = report.sdk_only().then(|| sdk_only(&report));
         let actions = report.compose_manager_attestation.map(|m| m.actions);
         Ok(Self {
@@ -204,6 +210,7 @@ impl Observed {
             workload: actions.as_deref().map(launcher::workload),
             instance_id: report.info.instance_id,
             boot,
+            rtmr3,
             actions,
             tls_key: report
                 .tls_cert_fingerprint
@@ -218,7 +225,7 @@ impl Observed {
         history::compare(
             previous,
             &self.instance_id,
-            self.boot.rtmr.as_ref().map(|r| r[3].as_str()),
+            &self.rtmr3,
             self.actions.as_deref(),
             self.fetched_at,
         )
@@ -252,6 +259,10 @@ fn log_change(outcome: &Outcome) -> Option<Change> {
             losses.counted(),
         )
     })
+}
+
+fn quoted_rtmr3(boot: &Boot) -> Option<[u8; 48]> {
+    hex::decode(&boot.rtmr.as_ref()?[3]).ok()?.try_into().ok()
 }
 
 pub fn boot(report: &Report) -> Result<Boot> {
@@ -584,6 +595,7 @@ mod tests {
             instance_id: id.into(),
             workload,
             boot: booted("c1", "a"),
+            rtmr3: vec!["a".into()],
             actions: None,
             tls_key: None,
             files: Vec::new(),
@@ -661,6 +673,7 @@ mod tests {
             exp: 0,
             expired: false,
             corrected_by: None,
+            correction: None,
             tls_keys: Vec::new(),
             model_keys: Vec::new(),
             open: Vec::new(),

@@ -377,6 +377,9 @@ impl Style {
                 c.open.len(),
                 self.expiry(c, now)
             ));
+            if let (Some(seq), Some(reason)) = (c.corrected_by, &c.correction) {
+                out.push_str(&format!("      entry {seq}: {reason}\n"));
+            }
             out.extend(c.neighbours.iter().map(|n| {
                 format!(
                     "      {}  {} runs beside it on {}, named by {}\n",
@@ -1057,6 +1060,7 @@ model.example  entry 7
             exp,
             expired: exp <= NOW,
             corrected_by: None,
+            correction: None,
             tls_keys: vec!["aa".into()],
             model_keys: Vec::new(),
             open: (0..open).map(|_| check("route", "nvswitch", "x")).collect(),
@@ -1115,6 +1119,7 @@ model.example  entry 7
         summary.keys[1].retired_by = Some(45);
         summary.current[0].expired = true;
         summary.current[0].corrected_by = Some(46);
+        summary.current[0].correction = Some("Entry 44 says of machine aa \"x\".".into());
         summary.current[1].ended = Some(Ended {
             reason: "served through the gateway only".into(),
             successor: Some("cloud-api.near.ai/z-ai/glm-5.3-flash".into()),
@@ -1125,7 +1130,9 @@ model.example  entry 7
             "{out}"
         );
         assert!(
-            out.contains("expired 2026-12-14 10:23 UTC · corrected by entry 46"),
+            out.contains(
+                "expired 2026-12-14 10:23 UTC · corrected by entry 46\n      entry 46: Entry 44 says of machine aa \"x\".\n"
+            ),
             "{out}"
         );
         assert!(

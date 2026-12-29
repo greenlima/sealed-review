@@ -13,7 +13,7 @@ use crate::feed::Current;
 use crate::moment::Moment;
 use crate::report::Report;
 use crate::verdict::{Check, Status};
-use crate::{deploy, gateway, image, launcher, quote};
+use crate::{deploy, events, gateway, image, launcher, quote};
 
 /// Where each entry's evidence is released: `<base>/feed-<seq>/evidence-<seq>.tar.gz` and `SHA256SUMS`.
 pub const RELEASES: &str = "https://github.com/greenlima/sealed-review/releases/download";
@@ -90,6 +90,12 @@ pub enum Outcome {
         seq: u64,
         kept: usize,
         new: usize,
+    },
+    /// The log is as it should be, but read so long after the earlier one that an action could have
+    /// been written and dropped in between.
+    Gap {
+        seq: u64,
+        secs: u64,
     },
     /// On the same boot, the log differs from the earlier one other than by growing.
     Differs {
@@ -176,7 +182,7 @@ impl Losses {
             .map(|(class, actions)| format!("{class}: {}", actions.join("; ")))
             .collect();
         format!(
-            "on the same boot, the log no longer holds {} of the {total} actions in entry {seq}'s evidence \
+            "with no new boot in RTMR3, the log no longer holds {} of the {total} actions in entry {seq}'s evidence \
              as they were. {}",
             self.gone(),
             named.join(". ")
@@ -227,11 +233,15 @@ impl Earlier {
             .map(|l| (l.rtmr3.as_str(), l.fetched_at, l.actions.as_slice()))
     }
 
+    /// 1 December 2026, when a sample's log was read.
+    #[cfg(test)]
+    pub const SAMPLED_AT: u64 = 1_796_083_200;
+
     #[cfg(test)]
     pub fn sample(seq: u64, instance_id: &str, rtmr3: &str, actions: &[Value]) -> Self {
         let log = Log {
             rtmr3: rtmr3.into(),
-            fetched_at: 0,
+            fetched_at: Self::SAMPLED_AT,
             actions: actions.to_vec(),
             files: Vec::new(),
         };
@@ -487,12 +497,13 @@ fn differences(
     losses
 }
 
-/// How the log of `instance_id`, booted with `rtmr3` and fetched at `fetched_at`, stands against
-/// the previous entry's.
+/// How the log of `instance_id`, fetched at `fetched_at`, stands against the previous entry's.
+/// `rtmr3` is every value the register held since the boot (`events::held`), the quoted one last: a
+/// program that measures an event of its own moves RTMR3 on without a new boot.
 pub fn compare(
     previous: &Previous,
     instance_id: &str,
-    rtmr3: Option<&str>,
+    rtmr3: &[String],
     actions: Option<&[Value]>,
     fetched_at: u64,
 ) -> Outcome {
@@ -507,7 +518,7 @@ pub fn compare(
         Previous::Read(earlier) => earlier,
     };
     let seq = earlier.seq;
-    let (Some(rtmr3), Some(actions)) = (rtmr3, actions) else {
+    let Some(actions) = actions.filter(|_| !rtmr3.is_empty()) else {
         return Outcome::NoLog;
     };
     let Some(log) = earlier.logs.get(instance_id) else {
@@ -516,31 +527,42 @@ pub fn compare(
         }
         return Outcome::NotReviewed { seq };
     };
-    if !log.rtmr3.eq_ignore_ascii_case(rtmr3) {
+    if !rtmr3.iter().any(|r| r.eq_ignore_ascii_case(&log.rtmr3)) {
         return Outcome::Rebooted {
             seq,
             actions: actions.len(),
         };
     }
     let total = log.actions.len();
-    if actions.starts_with(&log.actions) {
-        return Outcome::Extends {
+    let outcome = if actions.starts_with(&log.actions) {
+        Outcome::Extends {
             seq,
             kept: total,
             new: actions.len() - total,
-        };
+        }
+    } else {
+        Outcome::Differs {
+            seq,
+            total,
+            losses: differences(&log.actions, &log.files, actions, fetched_at),
+        }
+    };
+    let secs = fetched_at.saturating_sub(log.fetched_at);
+    let passes = match &outcome {
+        Outcome::Differs { losses, .. } => losses.status() == Status::Pass,
+        _ => true,
+    };
+    if passes && secs > RETENTION_SECS {
+        return Outcome::Gap { seq, secs };
     }
-    Outcome::Differs {
-        seq,
-        total,
-        losses: differences(&log.actions, &log.files, actions, fetched_at),
-    }
+    outcome
 }
 
 /// Link 7: the machine's launcher log still holds, in order and unchanged, every action of its log
 /// behind the host's current entry, unless it booted again since or the action aged out. A lost
 /// start of a running service warns, as the workload is read from the log; an edit or an
-/// insertion fails, as retention explains neither.
+/// insertion fails, as retention explains neither; more than the retention between the two logs
+/// warns, as an action could have come and gone unseen.
 pub fn check(outcome: &Outcome) -> Check {
     let (status, detail) = match outcome {
         Outcome::NoEntry => (
@@ -566,19 +588,28 @@ pub fn check(outcome: &Outcome) -> Check {
         Outcome::Rebooted { seq, actions } => (
             Status::Pass,
             format!(
-                "booted again since entry {seq} (RTMR3 changed): a new log of {actions} actions"
+                "booted again since entry {seq} (RTMR3 started over): a new log of {actions} actions"
             ),
         ),
         Outcome::Extends { seq, kept, new } => (
             Status::Pass,
             format!("extends entry {seq}'s log: its {kept} actions kept in order, {new} new"),
         ),
+        Outcome::Gap { seq, secs } => (
+            Status::Warn,
+            format!(
+                "read {:.1} days after entry {seq}'s log, longer than the launcher's seven days of retention: \
+                 an action written and dropped in between would leave no trace",
+                *secs as f64 / 86_400.0
+            ),
+        ),
         Outcome::Differs { seq, total, losses } => (losses.status(), losses.told(*seq, *total)),
     };
     Check::new(7, ID, status, detail)
 }
 
-/// The outcome for one machine bundle, its RTMR3 read from its quote without verifying it.
+/// The outcome for one machine bundle, its RTMR3 read from its quote without verifying it, and
+/// followed through the events taken with that quote.
 pub fn of_bundle(previous: &Previous, bundle: &Bundle) -> Outcome {
     let Ok(report) = Report::parse(&bundle.report) else {
         return Outcome::NoLog;
@@ -587,11 +618,16 @@ pub fn of_bundle(previous: &Previous, bundle: &Bundle) -> Outcome {
         .then(|| hex::decode(&report.intel_quote).ok())
         .flatten()
         .and_then(|q| Quote::parse(&q).ok())
-        .and_then(|q| q.report.as_td10().map(|t| hex::encode(t.rt_mr3)));
+        .and_then(|q| {
+            q.report
+                .as_td10()
+                .map(|t| events::held(report.events(), &t.rt_mr3))
+        })
+        .unwrap_or_default();
     compare(
         previous,
         &report.info.instance_id,
-        rtmr3.as_deref(),
+        &rtmr3,
         report
             .compose_manager_attestation
             .as_ref()
@@ -623,12 +659,18 @@ mod tests {
 
     fn compared(earlier: &[Value], now: &[Value], fetched_at: u64) -> Outcome {
         let previous = Previous::Read(Earlier::sample(31, "gpu", "aa", earlier));
-        compare(&previous, "gpu", Some("aa"), Some(now), fetched_at)
+        compare(&previous, "gpu", &["aa".into()], Some(now), fetched_at)
     }
 
     fn read(actions: &[Value], rtmr3: &str) -> Outcome {
         let previous = Previous::Read(Earlier::sample(31, "gpu", "aa", &log()));
-        compare(&previous, "gpu", Some(rtmr3), Some(actions), NOVEMBER_26)
+        compare(
+            &previous,
+            "gpu",
+            &[rtmr3.into()],
+            Some(actions),
+            NOVEMBER_26,
+        )
     }
 
     fn losses(outcome: Outcome) -> Losses {
@@ -735,7 +777,7 @@ mod tests {
         let read = losses(compare(
             &previous,
             "gpu",
-            Some("aa"),
+            &["aa".into()],
             Some(&later),
             DECEMBER_5,
         ));
@@ -791,18 +833,65 @@ mod tests {
     }
 
     #[test]
+    fn an_event_measured_after_the_boot_is_no_new_boot() {
+        let previous = Previous::Read(Earlier::sample(66, "gpu", "aa", &log()));
+        let with = |rtmr3: &[&str], actions: &[Value]| {
+            let values: Vec<String> = rtmr3.iter().map(|r| (*r).to_owned()).collect();
+            compare(&previous, "gpu", &values, Some(actions), DECEMBER_5)
+        };
+        let mut grown = log();
+        grown.push(up("2026-12-01T09:00:00", "router"));
+        assert_eq!(
+            with(&["99", "aa", "bb"], &grown),
+            Outcome::Extends {
+                seq: 66,
+                kept: 3,
+                new: 1
+            }
+        );
+        let lost = with(&["aa", "bb"], &log()[..2]);
+        assert_eq!(check(&lost).status, Status::Warn);
+        assert!(matches!(
+            with(&["99", "bb"], &grown),
+            Outcome::Rebooted { seq: 66, .. }
+        ));
+    }
+
+    #[test]
+    fn more_than_the_retention_between_two_logs_warns_and_hides_no_failure() {
+        let limit = Earlier::SAMPLED_AT + RETENTION_SECS;
+        let mut aged = log();
+        aged.remove(0);
+        for now in [log(), aged] {
+            assert_eq!(check(&compared(&log(), &now, limit)).status, Status::Pass);
+            let late = check(&compared(&log(), &now, limit + 86_400));
+            assert_eq!(late.status, Status::Warn);
+            assert!(
+                late.detail
+                    .starts_with("read 8.0 days after entry 31's log"),
+                "{}",
+                late.detail
+            );
+        }
+        let mut edited = log();
+        edited[1] = up("2026-11-24T10:02:03.456", "other");
+        let failed = check(&compared(&log(), &edited, limit + 86_400));
+        assert_eq!(failed.status, Status::Fail);
+    }
+
+    #[test]
     fn without_the_earlier_evidence_the_check_is_unknown() {
         let unavailable = Previous::Unavailable {
             seq: 44,
             why: "fetching …: 404".into(),
         };
-        let outcome = compare(&unavailable, "gpu", Some("aa"), Some(&log()), 0);
+        let outcome = compare(&unavailable, "gpu", &["aa".into()], Some(&log()), 0);
         assert_eq!(check(&outcome).status, Status::Unknown);
         assert_eq!(
             check(&compare(
                 &Previous::None,
                 "gpu",
-                Some("aa"),
+                &["aa".into()],
                 Some(&log()),
                 0
             ))
@@ -811,19 +900,19 @@ mod tests {
         );
         let other = Previous::Read(Earlier::sample(31, "gpu", "aa", &log()));
         assert_eq!(
-            compare(&other, "new", Some("aa"), Some(&log()), 0),
+            compare(&other, "new", &["aa".into()], Some(&log()), 0),
             Outcome::NotReviewed { seq: 31 }
         );
-        assert_eq!(
-            compare(&other, "gpu", None, Some(&log()), 0),
-            Outcome::NoLog
-        );
+        assert_eq!(compare(&other, "gpu", &[], Some(&log()), 0), Outcome::NoLog);
     }
 
     #[test]
     fn a_kept_log_is_found_by_its_machine_only() {
         let earlier = Earlier::sample(31, "gpu", "aa", &log());
-        assert_eq!(earlier.log("gpu"), Some(("aa", 0, log().as_slice())));
+        assert_eq!(
+            earlier.log("gpu"),
+            Some(("aa", Earlier::SAMPLED_AT, log().as_slice()))
+        );
         assert_eq!(earlier.log("new"), None);
     }
 

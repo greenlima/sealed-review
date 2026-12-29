@@ -10,6 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::bundle::{Bundle, MAX_AGE_SECS, Sweep};
+use crate::correction::{self, Difference, Mistake};
 use crate::gateway;
 use crate::launcher::Workload;
 use crate::pq;
@@ -745,6 +746,9 @@ pub struct Current {
     pub exp: u64,
     pub expired: bool,
     pub corrected_by: Option<u64>,
+    /// The correcting entry's reason: what the entry said, what is true and whether a result changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction: Option<String>,
     /// SHA-256 of the TLS key of each machine the verdict reviewed.
     pub tls_keys: Vec<String>,
     /// For a gateway route, the model keys a request may be encrypted to.
@@ -849,6 +853,7 @@ impl Issued {
             exp: self.exp,
             expired: self.exp <= self.now,
             corrected_by: None,
+            correction: None,
             tls_keys: machines.iter().filter_map(|(_, m)| pinned(m)).collect(),
             model_keys: machines
                 .iter()
@@ -1666,13 +1671,44 @@ impl Feed {
         Ok(serde_json::to_value(ear)?)
     }
 
+    /// An entry's claims, when it was issued, and the correction rules it must meet: a correction
+    /// names the entry that made the mistake, not an earlier correction of it.
+    pub fn correctable(&self, seq: u64) -> Result<(Value, u64)> {
+        self.verdict_at(seq)?;
+        let target = &self.entries[(seq - 1) as usize];
+        if let Some(c) = &target.link.corrects {
+            bail!("entry {seq} corrects entry {}; correct that one", c.seq);
+        }
+        let (_, payload, _) = parts(&target.jws)?;
+        let claims: Value = decode(payload)?;
+        let iat = claims["iat"].as_u64().context("the entry has no iat")?;
+        Ok((claims, iat))
+    }
+
+    /// Entry `seq` stated again as `redraft`, the review of the same evidence by this build, with
+    /// the reason in the feed's standard form and every difference from the entry.
+    pub fn restatement(
+        &self,
+        seq: u64,
+        mut redraft: Value,
+        mistake: &Mistake,
+        now: u64,
+    ) -> Result<(Value, Vec<Difference>)> {
+        let (original, _) = self.correctable(seq)?;
+        let (reason, differences) = correction::reason(seq, &original, &redraft, mistake)?;
+        redraft["iat"] = now.into();
+        redraft["sr_method"] = self.drafting(now)?.into();
+        redraft["sr_feed"] = serde_json::to_value(Link {
+            corrects: Some(Correction { seq, reason }),
+            ..self.next_link()
+        })?;
+        Ok((redraft, differences))
+    }
+
     /// Restates entry `seq` with `status` for it and every machine in it; it keeps the entry's expiry.
     pub fn correction(&self, seq: u64, status: Tier, reason: &str, now: u64) -> Result<Value> {
-        self.verdict_at(seq)?;
         ensure!(!reason.trim().is_empty(), "a correction needs a reason");
-        let target = &self.entries[(seq - 1) as usize];
-        let (_, payload, _) = parts(&target.jws)?;
-        let mut claims: Value = decode(payload)?;
+        let (mut claims, _) = self.correctable(seq)?;
         let status = serde_json::to_value(status)?;
         let restate = |parts: Option<&mut serde_json::Map<String, Value>>| {
             for part in parts.into_iter().flat_map(|p| p.values_mut()) {
@@ -1885,11 +1921,24 @@ impl Feed {
     }
 
     pub fn summary(&self, now: u64) -> Summary {
+        self.summarised(&self.entries, now)
+    }
+
+    /// The host's verdict that entry `seq` followed: what its launcher logs were compared with.
+    pub fn followed(&self, seq: u64, name: &str, now: u64) -> Option<Current> {
+        let earlier = usize::try_from(seq.saturating_sub(1)).ok()?;
+        self.summarised(self.entries.get(..earlier)?, now)
+            .current
+            .into_iter()
+            .find(|c| c.host == name)
+    }
+
+    fn summarised(&self, entries: &[Stored], now: u64) -> Summary {
         let mut current: BTreeMap<&str, Current> = BTreeMap::new();
-        let mut names_of: HashMap<u64, Vec<&str>> = HashMap::with_capacity(self.entries.len());
+        let mut names_of: HashMap<u64, Vec<&str>> = HashMap::with_capacity(entries.len());
         for Stored {
             link, body, method, ..
-        } in &self.entries
+        } in entries
         {
             let Body::Verdict(v) = body else {
                 continue;
@@ -1906,8 +1955,27 @@ impl Feed {
                         continue;
                     };
                     if entry.seq == c.seq {
-                        entry.status = v.routes.get(&entry.host).map_or(v.status, |s| s.ear_status);
-                        entry.corrected_by = Some(link.seq);
+                        let section = v.routes.get(&entry.host);
+                        let machines: Vec<_> = match section {
+                            Some(s) => s
+                                .machines
+                                .iter()
+                                .filter_map(|m| v.submods.get_key_value(m))
+                                .collect(),
+                            None => v.submods.iter().collect(),
+                        };
+                        let status = section.map_or(v.status, |s| s.ear_status);
+                        let route = section.map_or(&v.route, |s| &s.route);
+                        *entry = Current {
+                            seq: entry.seq,
+                            method: entry.method,
+                            exp: entry.exp,
+                            expired: entry.expired,
+                            corrected_by: Some(link.seq),
+                            correction: Some(c.reason.clone()),
+                            neighbours: section.map_or_else(Vec::new, |s| s.neighbours.clone()),
+                            ..at.current(name, status, &machines, route, None)
+                        };
                     }
                 }
                 continue;
@@ -2971,6 +3039,63 @@ mod tests {
             (current.seq, current.status, current.corrected_by),
             (1, Tier::Contraindicated, Some(2))
         );
+    }
+
+    #[test]
+    fn a_restatement_keeps_each_status_and_the_expiry_and_gives_its_reason() {
+        let f = Fixture::new("restate");
+        let mut wrong = gateway_review(f.now - 60);
+        wrong.candidates[0].checks[0].detail = "booted again".into();
+        wrong.candidates[1].tier = Tier::Contraindicated;
+        wrong.tier = Tier::Contraindicated;
+        let original = f.feed().unwrap().gateway_verdict(&wrong, f.now).unwrap();
+        f.append(&f.verdict());
+        f.append(&f.feed().unwrap().gateway_verdict(&wrong, f.now).unwrap());
+        let mut right = wrong;
+        right.candidates[0].checks[0].detail = "kept its log".into();
+        let feed = f.feed().unwrap();
+        let (_, issued) = feed.correctable(2).unwrap();
+        let mistake = Mistake {
+            said: "booted again".into(),
+            truth: "It did not.".into(),
+            cause: "a test.".into(),
+            changes_result: false,
+        };
+        let later = f.now + 2 * MAX_AGE_SECS;
+        let redraft = feed.gateway_verdict(&right, issued).unwrap();
+        let (claims, found) = feed.restatement(2, redraft, &mistake, later).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (&claims["iat"], &claims["exp"]),
+            (&later.into(), &original["exp"])
+        );
+        for (label, machine) in original["submods"].as_object().unwrap() {
+            assert_eq!(
+                claims["submods"][label]["ear_status"],
+                machine["ear_status"]
+            );
+        }
+        f.append(&claims);
+        let feed = f.feed().unwrap();
+        let summary = feed.summary(later);
+        let glm = summary.current.iter().find(|c| c.host == GLM).unwrap();
+        assert_eq!(
+            (
+                glm.seq,
+                glm.status,
+                glm.corrected_by,
+                glm.correction.as_deref()
+            ),
+            (
+                2,
+                Tier::Contraindicated,
+                Some(3),
+                claims["sr_feed"]["corrects"]["reason"].as_str()
+            )
+        );
+        assert!(error(feed.correctable(3)).contains("correct that one"));
+        assert!(feed.followed(2, GLM, later).is_none());
+        assert_eq!(feed.followed(3, GLM, later).unwrap().corrected_by, None);
     }
 
     /// A verdict restated as issued at `iat` and following `method`, as a later build would draft it.

@@ -4,6 +4,9 @@
     "nearaidev/compose-manager": "nearai/compose-manager",
     "nearaidev/compose-manager-launcher": "nearai/compose-manager",
     "nearaidev/compose-manager-otelcol": "nearai/compose-manager",
-    "nearaidev/cvm-ingress": "nearai/cvm-ingress"
+    "nearaidev/cvm-ingress": "nearai/cvm-ingress",
+    "nearaidev/sglang": "nearai/cvm-compose-files",
+    "nearaidev/vllm": "nearai/cvm-compose-files",
+    "nearaidev/vllm-proxy-rs": "nearai/inference-proxy"
   }
 }

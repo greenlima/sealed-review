@@ -5,11 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use serde_json::Value;
 
 mod attributes;
 mod binding;
 mod bundle;
 mod compose;
+mod correction;
 mod deploy;
 mod diff;
 mod drift;
@@ -128,11 +130,34 @@ enum Command {
         #[command(flatten)]
         announce: AnnounceArgs,
     },
-    /// Write an unsigned entry that corrects an earlier one
+    /// Review an entry's own evidence again and write the unsigned entry that corrects it
     Correct {
         seq: u64,
-        #[arg(long, value_parser = parse_tier)]
-        status: verdict::Tier,
+        /// The entry's evidence, as `draft` was given it: the fetch directory of a direct entry, or
+        /// the answer directory of each of a gateway entry's routes
+        #[arg(required = true, value_name = "EVIDENCE")]
+        dirs: Vec<PathBuf>,
+        /// The mistaken words, exactly as the entry has them
+        #[arg(long)]
+        said: String,
+        /// What is true instead, in whole sentences
+        #[arg(long)]
+        truth: String,
+        /// What caused the mistake and which release fixes it, in one sentence
+        #[arg(long)]
+        cause: String,
+        /// The correction changes a check's result or a status; without this such a change is refused
+        #[arg(long)]
+        changes_result: bool,
+        #[command(flatten)]
+        feed: FeedArgs,
+        #[command(flatten)]
+        images: ImageArgs,
+    },
+    /// Write an unsigned entry that takes an earlier one's verdict back: status `none` for it and
+    /// every machine in it, until `correct` or a new verdict follows
+    Withdraw {
+        seq: u64,
         #[arg(long)]
         reason: String,
         #[command(flatten)]
@@ -487,10 +512,6 @@ fn continuity(reviews: &[&review::Review]) {
     }
 }
 
-fn parse_tier(text: &str) -> Result<verdict::Tier> {
-    serde_json::from_value(text.into()).context("affirming, warning, contraindicated or none")
-}
-
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
@@ -727,15 +748,7 @@ async fn main() -> Result<()> {
             if let Some(path) = drift {
                 outdated(&drift::read(&path)?, &fresh)?;
             }
-            let reviewed = fresh
-                .into_iter()
-                .map(|b| {
-                    let logs = history::check(&history::of_bundle(&previous, &b));
-                    let review = review::machine(&b, &images, review::Role::Direct, vec![logs])?;
-                    Ok((b, review))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            continuity(&reviewed.iter().map(|(_, r)| r).collect::<Vec<_>>());
+            let reviewed = direct_reviews(fresh, &images, &previous)?;
             let mut claims = feed.verdict(&sweep, &reviewed, now)?;
             announce.apply(&mut claims)?;
             eprintln!("status {}", claims["ear_status"]);
@@ -743,12 +756,46 @@ async fn main() -> Result<()> {
         }
         Command::Correct {
             seq,
-            status,
-            reason,
+            dirs,
+            said,
+            truth,
+            cause,
+            changes_result,
             feed,
+            images,
         } => {
+            let mistake = correction::Mistake {
+                said,
+                truth,
+                cause,
+                changes_result,
+            };
+            let (base, feed) = (feed.evidence.clone(), feed.open()?);
+            let (original, issued) = feed.correctable(seq)?;
+            let host = original["sr_scope"]["host"].as_str().unwrap_or_default();
+            let redraft = if host.split('/').next() == Some(gateway::HOST) {
+                gateway_claims(&feed, &base, &dirs, &images, issued, Some(seq)).await?
+            } else {
+                anyhow::ensure!(dirs.len() == 1, "a direct entry has one fetch directory");
+                let (sweep, mut bundles) = bundle::Sweep::read(&dirs[0])?;
+                let nonces = correction::nonces(&original);
+                bundles.retain(|b| nonces.contains(b.nonce.as_str()));
+                let followed = feed.followed(seq, &sweep.host, issued);
+                let previous = previous(&base, followed.as_ref()).await;
+                let reviewed = direct_reviews(bundles, &images.images()?, &previous)?;
+                feed.verdict(&sweep, &reviewed, issued)?
+            };
+            let (claims, differences) = feed.restatement(seq, redraft, &mistake, now()?)?;
+            for difference in &differences {
+                eprintln!("{difference}");
+            }
+            eprintln!("reason: {}", claims["sr_feed"]["corrects"]["reason"]);
+            eprintln!("status {}", claims["ear_status"]);
+            drafted(&feed.write_draft(&claims)?);
+        }
+        Command::Withdraw { seq, reason, feed } => {
             let feed = feed.open()?;
-            let claims = feed.correction(seq, status, &reason, now()?)?;
+            let claims = feed.correction(seq, verdict::Tier::None, &reason, now()?)?;
             drafted(&feed.write_draft(&claims)?);
         }
         Command::End {
@@ -1207,45 +1254,9 @@ async fn gateway_command(command: GatewayCommand) -> Result<()> {
             images,
             announce,
         } => {
-            let (evidence, feed, at) = (feed.evidence.clone(), feed.open()?, now()?);
-            let sections = feed.sections(at);
-            anyhow::ensure!(
-                sections || answers.len() == 1,
-                "method 2, which puts several routes in one entry, does not apply yet; draft one route per entry"
-            );
-            let summary = feed.summary(at);
-            let mut earlier: HashMap<Option<u64>, history::Previous> = HashMap::new();
-            let mut routed = Vec::with_capacity(answers.len());
-            for dir in &answers {
-                let newest = gateway::answers(dir)?
-                    .pop()
-                    .context("no gateway answer to draft from")?;
-                anyhow::ensure!(
-                    !sections || routes::listed(&newest.model),
-                    "{} is not in the feed's routes (profiles/routes.json)",
-                    newest.model
-                );
-                let route = format!("{}/{}", newest.host, newest.model);
-                let current = summary.current.iter().find(|c| c.host == route);
-                let seq = current.filter(|c| c.ended.is_none()).map(|c| c.seq);
-                if let std::collections::hash_map::Entry::Vacant(e) = earlier.entry(seq) {
-                    e.insert(previous(&evidence, current).await);
-                }
-                routed.push((dir, seq));
-            }
-            let mut reviews = Vec::with_capacity(answers.len());
-            for (dir, seq) in routed {
-                let review = gateway_reviewed(dir, &images, earlier.get(&seq))?;
-                continuity(&review.candidates.iter().collect::<Vec<_>>());
-                reviews.push(review);
-            }
-            let mut claims = match sections {
-                true => {
-                    unrouted(&reviews);
-                    feed.routes_verdict(&reviews, at)?
-                }
-                false => feed.gateway_verdict(&reviews[0], at)?,
-            };
+            let (evidence, feed) = (feed.evidence.clone(), feed.open()?);
+            let mut claims =
+                gateway_claims(&feed, &evidence, &answers, &images, now()?, None).await?;
             announce.apply(&mut claims)?;
             for (route, section) in claims["sr_scope"]["routes"]
                 .as_object()
@@ -1262,6 +1273,76 @@ async fn gateway_command(command: GatewayCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The claims of a gateway entry drafted at `at` from one answer directory per route. When it
+/// restates entry `corrects`, launcher logs are compared with the entry that one followed.
+async fn gateway_claims(
+    feed: &feed::Feed,
+    evidence: &str,
+    answers: &[PathBuf],
+    images: &ImageArgs,
+    at: u64,
+    corrects: Option<u64>,
+) -> Result<Value> {
+    let sections = feed.sections(at);
+    anyhow::ensure!(
+        sections || answers.len() == 1,
+        "method 2, which puts several routes in one entry, does not apply yet; draft one route per entry"
+    );
+    let summary = feed.summary(at);
+    let mut earlier: HashMap<Option<u64>, history::Previous> = HashMap::new();
+    let mut routed = Vec::with_capacity(answers.len());
+    for dir in answers {
+        let newest = gateway::answers(dir)?
+            .pop()
+            .context("no gateway answer to draft from")?;
+        anyhow::ensure!(
+            !sections || routes::listed(&newest.model),
+            "{} is not in the feed's routes (profiles/routes.json)",
+            newest.model
+        );
+        let route = format!("{}/{}", newest.host, newest.model);
+        let followed = corrects.and_then(|seq| feed.followed(seq, &route, at));
+        let current = match corrects {
+            Some(_) => followed.as_ref(),
+            None => summary.current.iter().find(|c| c.host == route),
+        };
+        let seq = current.filter(|c| c.ended.is_none()).map(|c| c.seq);
+        if let std::collections::hash_map::Entry::Vacant(e) = earlier.entry(seq) {
+            e.insert(previous(evidence, current).await);
+        }
+        routed.push((dir, seq));
+    }
+    let mut reviews = Vec::with_capacity(answers.len());
+    for (dir, seq) in routed {
+        let review = gateway_reviewed(dir, images, earlier.get(&seq))?;
+        continuity(&review.candidates.iter().collect::<Vec<_>>());
+        reviews.push(review);
+    }
+    if !sections {
+        return feed.gateway_verdict(&reviews[0], at);
+    }
+    unrouted(&reviews);
+    feed.routes_verdict(&reviews, at)
+}
+
+/// Reviews each bundle of a host reached directly, its launcher log compared with the previous entry's.
+fn direct_reviews(
+    bundles: Vec<bundle::Bundle>,
+    images: &image::Images,
+    previous: &history::Previous,
+) -> Result<Vec<(bundle::Bundle, review::Review)>> {
+    let reviewed = bundles
+        .into_iter()
+        .map(|b| {
+            let logs = history::check(&history::of_bundle(previous, &b));
+            let review = review::machine(&b, images, review::Role::Direct, vec![logs])?;
+            Ok((b, review))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    continuity(&reviewed.iter().map(|(_, r)| r).collect::<Vec<_>>());
+    Ok(reviewed)
 }
 
 /// Names each route of the feed's list that no answer directory covers: the entry gives it no verdict.
